@@ -10,6 +10,7 @@ compile_commands.json
 *.ppm
 *.sock
 .claude/
+.kilo/
 
 # Personal design notes and plans, not part of the repo.
 docs/scratch/
