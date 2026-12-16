@@ -362,6 +362,22 @@ impl Sessions {
                             if v.attached { "attached" } else { "detached" }
                         );
                     }
+                    Ok(SessionToService { msg: Some(session_to_service::Msg::Resize(r)) }) => {
+                        // Only a Windows session ghost-wrds signed in can be
+                        // resized: a console or RDP one is its own size.
+                        match s.windows_connection.lock().unwrap().as_ref() {
+                            Some(held) => {
+                                tracing::info!("session {}: resizing to {}x{}", s.id, r.width, r.height);
+                                held.set_size(r.width, r.height, r.refresh_mhz / 1000);
+                            }
+                            None => tracing::debug!(
+                                "session {}: {}x{} asked for; its Windows session can't be resized",
+                                s.id,
+                                r.width,
+                                r.height
+                            ),
+                        }
+                    }
                     Ok(_) => {}
                     Err(_) => break,
                 }

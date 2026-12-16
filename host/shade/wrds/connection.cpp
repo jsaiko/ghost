@@ -11,6 +11,7 @@
 #include <cstring>
 #include <new>
 
+#include "../idd/ghost_idd_ioctl.h"
 #include "config.hpp"
 #include "license.hpp"
 #include "wrds_log.hpp"
@@ -84,6 +85,8 @@ Connection::Connection(std::shared_ptr<PipeLink> link, ClientRequest request)
       id_(g_next_id++),
       closed_(CreateEventW(nullptr, TRUE, FALSE, nullptr))
 {
+    want_width_ = request_.width;
+    want_height_ = request_.height;
     trace(L"connection for %s\\%s, %ux%u, from %s (%s)", request_.domain.c_str(), request_.user.c_str(),
           request_.width, request_.height, request_.client_name.c_str(), request_.client_address.c_str());
 }
@@ -509,19 +512,50 @@ HRESULT Connection::GetHardwareId(WCHAR* id, DWORD count)
 HRESULT Connection::OnDriverLoad(ULONG session_id, HANDLE_PTR driver)
 {
     trace(L"OnDriverLoad: session %lu, handle %p", session_id, reinterpret_cast<void*>(driver));
-    // Ours now (wtsprotocol.idl); kept until there is something to say to
-    // the driver.
+    // Ours now (wtsprotocol.idl): what ghost-idd's IOCTLs go through. A
+    // reconnection loads the old session's driver in place of the new one's.
+    std::lock_guard<std::mutex> lock(idd_mutex_);
     if (idd_driver_) {
         CloseHandle(idd_driver_);
     }
     idd_driver_ = reinterpret_cast<HANDLE>(driver);
+    send_size_locked();
     return S_OK;
 }
 
 HRESULT Connection::OnDriverUnload(ULONG session_id)
 {
     trace(L"OnDriverUnload: session %lu", session_id);
+    std::lock_guard<std::mutex> lock(idd_mutex_);
+    if (idd_driver_) {
+        CloseHandle(idd_driver_);
+        idd_driver_ = nullptr;
+    }
     return S_OK;
+}
+
+void Connection::set_size(uint32_t width, uint32_t height, uint32_t refresh_hz)
+{
+    std::lock_guard<std::mutex> lock(idd_mutex_);
+    want_width_ = width;
+    want_height_ = height;
+    want_refresh_ = refresh_hz;
+    send_size_locked();
+}
+
+void Connection::send_size_locked()
+{
+    if (!idd_driver_ || want_width_ == 0 || want_height_ == 0) {
+        return;
+    }
+    // Only ghost-idd knows this IOCTL; another IDD (RdpIdd) refuses it.
+    GhostIddSize size{want_width_, want_height_, want_refresh_};
+    DWORD returned = 0;
+    if (DeviceIoControl(idd_driver_, IOCTL_GHOST_IDD_SET_SIZE, &size, sizeof size, nullptr, 0, &returned, nullptr)) {
+        trace(L"display: %ux%u", size.width, size.height);
+    } else {
+        trace(L"display: %ux%u refused (error %lu)", size.width, size.height, GetLastError());
+    }
 }
 
 HRESULT Connection::EnableWddmIdd(BOOL enabled)

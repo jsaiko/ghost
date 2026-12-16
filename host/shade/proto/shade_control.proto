@@ -34,6 +34,7 @@ message SessionToService {
     SessionReady ready = 1;     // the answer to SessionInit, on success
     SessionFailed failed = 2;   // the answer to SessionInit, on failure; then it exits
     ViewerChanged viewer = 3;   // a viewer attached or left
+    SessionResize resize = 4;   // the viewer wants the session this size
   }
 }
 
@@ -49,4 +50,14 @@ message SessionFailed {
 
 message ViewerChanged {
   bool attached = 1;
+}
+
+// What a viewer asked for (SessionHello.displays, ResolutionChange;
+// gdp-spec.md §7.2), already checked: even, 320-8192 a side. The service
+// resizes the Windows session if it can -- one ghost-wrds made, through
+// ghost-idd -- and the new size shows in the frames that follow.
+message SessionResize {
+  uint32 width = 1;
+  uint32 height = 2;
+  uint32 refresh_mhz = 3;  // 0: unchanged
 }

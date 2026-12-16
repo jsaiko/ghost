@@ -443,8 +443,16 @@ void Listener::serve_client(HANDLE pipe)
                 if (w == WAIT_OBJECT_0 + read_index) {
                     bool alive = link->finish_read(frames);
                     for (auto& f : frames) {
-                        if (FrameReader(f).type() == kDisconnect) {
+                        FrameReader r(f);
+                        if (r.type() == kDisconnect) {
                             break_connection(L"shade.exe disconnected");
+                        } else if (r.type() == kSize) {
+                            uint32_t width = r.u32();
+                            uint32_t height = r.u32();
+                            uint32_t refresh = r.u32();
+                            if (r.ok()) {
+                                conn->set_size(width, height, refresh);
+                            }
                         }
                     }
                     frames.clear();

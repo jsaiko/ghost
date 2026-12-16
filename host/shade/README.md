@@ -121,8 +121,16 @@ tools\idd-package.ps1 -Build build-shade -Version 0.1.0.1 -TrustCertificate -Ins
 reg add HKLM\SOFTWARE\ghost\wrds /v IddHardwareId /d ghost_remoteidd /f
 ```
 
-Not yet: the session's size from the client (always 1920x1080), and
-encoding from the swap chain here instead of capturing it again.
+The session is the size the viewer asks for (`SessionHello.displays`,
+`ResolutionChange`; gdp-spec.md §7.2): shade-session passes it to the
+service, which passes it to ghost-wrds, which hands it to the driver
+(`IOCTL_GHOST_IDD_SET_SIZE`, `idd/ghost_idd_ioctl.h`) through the device
+handle TermService gives it; the driver offers the size as a mode and
+lays the session out at it, and the frames announce the new size. A
+console or RDP session keeps its own size. `shade-probe -r WxH -R WxH`
+asks for sizes, in the hello and halfway through.
+
+Not yet: encoding from the swap chain here instead of capturing it again.
 
 `shade session-test` starts a session for the account it runs as, as
 the lobby does after a sign-in, and prints `-p PORT -P CERT -t TOKEN`

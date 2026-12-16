@@ -26,6 +26,7 @@
 
 namespace gdp::session {
 class ControlEnvelope;
+class DisplayDescriptor;
 class InputEnvelope;
 class SessionHello;
 class StatsReport;
@@ -59,6 +60,10 @@ public:
 		// The output size the session reports; asked at accept time.
 		std::function<void(int *width, int *height, uint32_t *refresh_mhz)> output_size;
 		std::function<void(const gdp::session::InputEnvelope &)> input;
+		// The viewer wants the output this size (its hello's first display,
+		// or a ResolutionChange), already checked against §7.2. If the
+		// output does change, the frames say so (send_video_frame).
+		std::function<void(uint32_t width, uint32_t height, uint32_t refresh_mhz)> resize_requested;
 	};
 
 	SessionServer(Config config, Hooks hooks);
@@ -125,6 +130,9 @@ private:
 	void on_input(const gdp::session::InputEnvelope &env);
 	void on_stats(const gdp::session::StatsReport &stats);
 	void send_displays_changed();
+	// Passes a size the viewer asked for to resize_requested, if §7.2
+	// allows it and it isn't the size already.
+	void request_size(const gdp::session::DisplayDescriptor &d);
 	void send_control(const google::protobuf::MessageLite &env);
 	void detach_viewer(const char *why);
 	void enforce_pending_limits(const std::string &source);

@@ -365,10 +365,20 @@ impl Link {
         self.send(&[2u8]).await
     }
 
+    /// The size the session should be: ghost-idd takes it now, or when it
+    /// loads; another display driver ignores it.
+    pub async fn set_size(&mut self, width: u32, height: u32, refresh_hz: u32) -> Result<()> {
+        let mut body = vec![3u8];
+        body.extend_from_slice(&width.to_le_bytes());
+        body.extend_from_slice(&height.to_le_bytes());
+        body.extend_from_slice(&refresh_hz.to_le_bytes());
+        self.send(&body).await
+    }
+
     /// Keeps the connection open, following it, until the Held is dropped
     /// (which disconnects the session) or TermService closes it.
     pub fn hold(mut self, label: String) -> Held {
-        let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        let (commands, mut received) = tokio::sync::mpsc::unbounded_channel::<Command>();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -388,21 +398,41 @@ impl Link {
                             break;
                         }
                     },
-                    _ = &mut stopped => {
-                        // Closing the pipe would do too; this says so.
-                        let _ = self.disconnect().await;
-                        break;
+                    command = received.recv() => match command {
+                        Some(Command::Size { width, height, refresh_hz }) => {
+                            if let Err(e) = self.set_size(width, height, refresh_hz).await {
+                                tracing::info!("{label}: {e:#}");
+                                break;
+                            }
+                        }
+                        // The Held is gone. Closing the pipe would do too;
+                        // this says so.
+                        None => {
+                            let _ = self.disconnect().await;
+                            break;
+                        }
                     }
                 }
             }
         });
-        Held { _stop: stop }
+        Held { commands }
     }
+}
+
+enum Command {
+    Size { width: u32, height: u32, refresh_hz: u32 },
 }
 
 /// A connection Link::hold follows; dropping it disconnects the session.
 pub struct Held {
-    _stop: tokio::sync::oneshot::Sender<()>,
+    commands: tokio::sync::mpsc::UnboundedSender<Command>,
+}
+
+impl Held {
+    /// Asks for the session at this size (Link::set_size).
+    pub fn set_size(&self, width: u32, height: u32, refresh_hz: u32) {
+        let _ = self.commands.send(Command::Size { width, height, refresh_hz });
+    }
 }
 
 /// How long TermService has to sign a user in: a first sign-in creates

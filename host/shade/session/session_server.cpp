@@ -291,6 +291,10 @@ void SessionServer::accept_viewer(Pending *p, const gs::SessionHello &hello, con
 	if (hooks_.viewer_attached) {
 		hooks_.viewer_attached(v->bt709);
 	}
+	// §6.2: the first display entry asks for a size, as a ResolutionChange.
+	if (hello.displays_size() > 0) {
+		request_size(hello.displays(0));
+	}
 
 	// Frames the client sent behind its hello, already buffered.
 	gs::ControlEnvelope queued;
@@ -339,11 +343,11 @@ void SessionServer::on_control(const gs::ControlEnvelope &env) {
 			hooks_.keyframe_requested();
 		}
 	} else if (env.has_resolution_change()) {
-		// The output's size follows the host's own monitor for now: answer
-		// with it, as §7.2 asks of a request the host doesn't carry out.
-		const gs::DisplayDescriptor &d = env.resolution_change().display();
-		SHADE_LOG_DEBUG("resolution change to %ux%u not supported; keeping %dx%d", d.width(), d.height(),
-			viewer_->announced_width, viewer_->announced_height);
+		// §7.2: answered at once with the output as it is. A session whose
+		// Windows session can be resized (ghost-idd's) changes size a moment
+		// later, and the frames announce it with another DisplaysChanged;
+		// any other keeps its monitor's size.
+		request_size(env.resolution_change().display());
 		send_displays_changed();
 	} else if (env.has_logout_request()) {
 		SHADE_LOG_INFO("the viewer asked to log out; not supported by a directly started session");
@@ -394,6 +398,25 @@ void SessionServer::on_input(const gs::InputEnvelope &env) {
 	}
 	if (hooks_.input) {
 		hooks_.input(env);
+	}
+}
+
+void SessionServer::request_size(const gs::DisplayDescriptor &d) {
+	const uint32_t w = d.width();
+	const uint32_t h = d.height();
+	if (w == 0 && h == 0) {
+		return; // no size asked for
+	}
+	if (w % 2 != 0 || h % 2 != 0 || w < 320 || h < 320 || w > 8192 || h > 8192) {
+		SHADE_LOG_INFO("viewer asked for %ux%u, which §7.2 refuses", w, h);
+		return;
+	}
+	if (viewer_ && (int)w == viewer_->announced_width && (int)h == viewer_->announced_height) {
+		return;
+	}
+	SHADE_LOG_INFO("viewer asked for %ux%u", w, h);
+	if (hooks_.resize_requested) {
+		hooks_.resize_requested(w, h, d.refresh_mhz());
 	}
 }
 

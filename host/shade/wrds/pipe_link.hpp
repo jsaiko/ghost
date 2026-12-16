@@ -21,6 +21,9 @@
 //     1 CONNECT       user, domain, password (strings), width, height (u32),
 //                     client name, client address (strings)
 //     2 DISCONNECT
+//     3 SIZE          width, height, refresh rate in Hz (u32; 0 is 60): the
+//                     size the session should be, passed to ghost-idd now or
+//                     once it loads (idd/ghost_idd_ioctl.h)
 //   ghost-wrds -> shade.exe
 //     101 TRACE        text: what TermService just did, for shade's log
 //     102 SESSION_ID   session id (u32): the session TermService created
@@ -52,6 +55,7 @@ constexpr uint32_t kMaxFrame = 64 * 1024;
 enum MsgType : uint8_t {
     kConnect = 1,
     kDisconnect = 2,
+    kSize = 3,
     kTrace = 101,
     kSessionId = 102,
     kLoggedOn = 103,

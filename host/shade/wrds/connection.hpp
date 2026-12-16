@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -78,6 +79,10 @@ public:
     // Signalled when TermService closes the connection.
     HANDLE closed_event() const { return closed_; }
 
+    // SIZE: the size the session should be, for ghost-idd -- now, or when
+    // its device loads.
+    void set_size(uint32_t width, uint32_t height, uint32_t refresh_hz);
+
     // IUnknown
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override;
     WRDS_IMPLEMENT_REFCOUNT
@@ -132,6 +137,8 @@ private:
 
     // Logs a line and sends it to shade.exe as a TRACE.
     void trace(_Printf_format_string_ const wchar_t* fmt, ...);
+    // Passes the wanted size to ghost-idd, if its device is loaded.
+    void send_size_locked();
     template <class T>
     void fill_common(T& s, unsigned groups) const;
 
@@ -139,7 +146,13 @@ private:
     ClientRequest request_;
     unsigned id_;
     HANDLE closed_;
+    // The session's ghost-idd device (OnDriverLoad), and the size it should
+    // be: CONNECT's, then each SIZE's. Both under idd_mutex_.
+    std::mutex idd_mutex_;
     HANDLE idd_driver_ = nullptr;
+    uint32_t want_width_ = 0;
+    uint32_t want_height_ = 0;
+    uint32_t want_refresh_ = 0;
 };
 
 }  // namespace wrds

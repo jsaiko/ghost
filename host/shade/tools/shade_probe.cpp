@@ -14,7 +14,9 @@
 // with the password in SHADE_PROBE_PASSWORD (never on a command line).
 //
 // Options: -s SECONDS (default 5), -o FILE (default probe.h264), -m to move
-// the host's pointer to the middle of the output once, checking input.
+// the host's pointer to the middle of the output once, checking input, -r WxH
+// to ask for that size in the hello, -R WxH to ask for it halfway through
+// (ResolutionChange).
 
 #include "gdp/clock.hpp"
 #include "gdp/datagram.hpp"
@@ -37,8 +39,8 @@ namespace {
 
 void usage() {
 	fprintf(stderr,
-		"usage: shade-probe -h HOST -p PORT -P SHA256 -t TOKEN [-s SECONDS] [-o FILE] [-m]\n"
-		"       shade-probe -h HOST -L LOBBY_PORT -K LOBBY_SHA256 -u USER [-s SECONDS] [-o FILE] [-m]\n"
+		"usage: shade-probe -h HOST -p PORT -P SHA256 -t TOKEN [-s SECONDS] [-o FILE] [-m] [-r WxH] [-R WxH]\n"
+		"       shade-probe -h HOST -L LOBBY_PORT -K LOBBY_SHA256 -u USER [-s SECONDS] [-o FILE] [-m] [-r WxH] [-R WxH]\n"
 		"         (password in SHADE_PROBE_PASSWORD)\n");
 }
 
@@ -99,7 +101,18 @@ bool lobby_login(const std::string &host, uint16_t port, const std::string &pin,
 	return ok;
 }
 
-int run_session(const Target &target, int seconds, const std::string &out_path, bool move_pointer) {
+// A size to ask for: in the hello, or as a ResolutionChange halfway through.
+struct SizeRequests {
+	uint32_t hello_width = 0, hello_height = 0;
+	uint32_t change_width = 0, change_height = 0;
+};
+
+bool parse_size(const char *v, uint32_t *w, uint32_t *h) {
+	return v && sscanf_s(v, "%ux%u", w, h) == 2;
+}
+
+int run_session(const Target &target, int seconds, const std::string &out_path, bool move_pointer,
+	const SizeRequests &sizes) {
 	FILE *out = nullptr;
 	if (fopen_s(&out, out_path.c_str(), "wb") != 0 || !out) {
 		fprintf(stderr, "cannot write %s\n", out_path.c_str());
@@ -119,6 +132,9 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 	bool have_highest = false;
 	bool wrote_keyframe = false;
 	uint64_t first_frame_us = 0, last_frame_us = 0, accept_us = 0;
+	// After a DisplaysChanged: report the next frame (§7.2: a keyframe).
+	bool report_next_frame = false;
+	bool sent_change = false;
 
 	conn->on_state_changed = [&](gdp::ConnectionState st) {
 		if (st == gdp::ConnectionState::kConnected) {
@@ -159,7 +175,9 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 							env.cursor_shape().height(), env.cursor_shape().hotspot_x(), env.cursor_shape().hotspot_y(),
 							env.cursor_shape().argb8888().size());
 					} else if (env.has_displays_changed()) {
-						printf("displays changed\n");
+						const gs::DisplayDescriptor &d = env.displays_changed().outputs(0).display();
+						printf("displays changed: %ux%u\n", d.width(), d.height());
+						report_next_frame = true;
 					}
 					return true;
 				});
@@ -171,6 +189,11 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 			hello->add_capabilities("color");
 			hello->add_decoders("software");
 			hello->set_client_name("shade-probe");
+			if (sizes.hello_width) {
+				gs::DisplayDescriptor *d = hello->add_displays();
+				d->set_width(sizes.hello_width);
+				d->set_height(sizes.hello_height);
+			}
 			control->send_message(env);
 		} else if (st == gdp::ConnectionState::kShutdown) {
 			fprintf(stderr, "connection closed: %s (code %llu)\n", conn->shutdown_reason().c_str(),
@@ -195,6 +218,10 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 			printf("first frame %.1f ms after accept, keyframe=%d, %zu bytes\n", (now - accept_us) / 1000.0,
 				frame.keyframe, frame.data.size());
 		}
+		if (report_next_frame) {
+			report_next_frame = false;
+			printf("next frame: keyframe=%d\n", frame.keyframe);
+		}
 		last_frame_us = now;
 		frames++;
 		keyframes += frame.keyframe ? 1 : 0;
@@ -213,6 +240,15 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 		Sleep(2);
 		transport.dispatch();
 		uint64_t now = gdp::monotonic_us();
+		if (accepted && control && sizes.change_width && !sent_change && now - start >= (uint64_t)seconds * 500'000) {
+			sent_change = true;
+			gs::ControlEnvelope env;
+			env.mutable_resolution_change()->set_stream_id(0);
+			env.mutable_resolution_change()->mutable_display()->set_width(sizes.change_width);
+			env.mutable_resolution_change()->mutable_display()->set_height(sizes.change_height);
+			control->send_message(env);
+			printf("asked for %ux%u\n", sizes.change_width, sizes.change_height);
+		}
 		if (accepted && control && now >= next_stats) {
 			next_stats = now + 250'000;
 			gs::ControlEnvelope env;
@@ -257,6 +293,7 @@ int main(int argc, char **argv) {
 	int seconds = 5;
 	std::string out_path = "probe.h264";
 	bool move_pointer = false;
+	SizeRequests sizes;
 	for (int i = 1; i < argc; ++i) {
 		std::string a = argv[i];
 		const char *v = i + 1 < argc ? argv[i + 1] : nullptr;
@@ -280,6 +317,10 @@ int main(int argc, char **argv) {
 			out_path = v, ++i;
 		} else if (a == "-m") {
 			move_pointer = true;
+		} else if (a == "-r" && parse_size(v, &sizes.hello_width, &sizes.hello_height)) {
+			++i;
+		} else if (a == "-R" && parse_size(v, &sizes.change_width, &sizes.change_height)) {
+			++i;
 		} else {
 			usage();
 			return 2;
@@ -305,5 +346,5 @@ int main(int argc, char **argv) {
 		usage();
 		return 2;
 	}
-	return run_session(target, seconds, out_path, move_pointer);
+	return run_session(target, seconds, out_path, move_pointer, sizes);
 }

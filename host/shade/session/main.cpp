@@ -227,6 +227,17 @@ int main(int argc, char **argv) {
 		report_viewer(false);
 	};
 	hooks.keyframe_requested = [&] { pipeline.request_keyframe(); };
+	hooks.resize_requested = [&](uint32_t w, uint32_t h, uint32_t refresh_mhz) {
+		// Only the service can resize the Windows session, and only one it
+		// had TermService create; started by hand, the output stays as is.
+		if (service) {
+			shade::control::SessionToService msg;
+			msg.mutable_resize()->set_width(w);
+			msg.mutable_resize()->set_height(h);
+			msg.mutable_resize()->set_refresh_mhz(refresh_mhz);
+			service->send(msg);
+		}
+	};
 	hooks.output_size = [&](int *w, int *h, uint32_t *refresh_mhz) {
 		pipeline.output_size(w, h);
 		*refresh_mhz = (uint32_t)fps * 1000;

@@ -1,4 +1,4 @@
-﻿// SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
+// SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
 // ghost-idd: the display of a GDP session TermService creates through
@@ -24,6 +24,8 @@
 #include <wudfwdm.h>
 #include <wdf.h>
 #include <IddCx.h>
+
+#include "ghost_idd_ioctl.h"
 
 #include <avrt.h>
 #include <d3d11.h>
@@ -220,6 +222,8 @@ struct DeviceContext {
     IDDCX_ADAPTER adapter;
     IDDCX_MONITOR monitor;
     SwapChainWorker* worker;
+    // The session's size: the first mode offered, and the one set.
+    Size size;
 };
 WDF_DECLARE_CONTEXT_TYPE(DeviceContext);
 
@@ -246,17 +250,106 @@ EVT_IDD_CX_MONITOR_ASSIGN_SWAPCHAIN monitor_assign_swapchain;
 EVT_IDD_CX_MONITOR_UNASSIGN_SWAPCHAIN monitor_unassign_swapchain;
 EVT_IDD_CX_MONITOR_GET_PHYSICAL_SIZE monitor_physical_size;
 
-// Fills `modes` (up to `capacity`) with the monitor modes; how many there are.
-UINT monitor_modes(IDDCX_MONITOR_MODE* modes, UINT capacity)
+constexpr UINT kMaxModes = ARRAYSIZE(kModes) + 1;
+
+// The sizes the monitor offers: `current` first, then the usual ones.
+UINT mode_sizes(Size current, Size (&out)[kMaxModes])
 {
-    const UINT count = ARRAYSIZE(kModes);
+    UINT n = 0;
+    out[n++] = current;
+    for (const Size& s : kModes) {
+        if (s.width != current.width || s.height != current.height) {
+            out[n++] = s;
+        }
+    }
+    return n;
+}
+
+DeviceContext* monitor_device(IDDCX_MONITOR monitor)
+{
+    return WdfObjectGet_DeviceContext(WdfObjectGet_MonitorContext(monitor)->device);
+}
+
+// Fills `modes` (up to `capacity`) with the monitor modes; how many there are.
+UINT monitor_modes(Size current, IDDCX_MONITOR_MODE* modes, UINT capacity)
+{
+    Size sizes[kMaxModes];
+    const UINT count = mode_sizes(current, sizes);
     for (UINT i = 0; modes && i < count && i < capacity; ++i) {
         modes[i] = {};
         modes[i].Size = sizeof modes[i];
         modes[i].Origin = IDDCX_MONITOR_MODE_ORIGIN_DRIVER;
-        fill_signal_info(modes[i].MonitorVideoSignalInfo, kModes[i], true);
+        fill_signal_info(modes[i].MonitorVideoSignalInfo, sizes[i], true);
     }
     return count;
+}
+
+// The same, as target modes.
+UINT target_modes(Size current, IDDCX_TARGET_MODE* modes, UINT capacity)
+{
+    Size sizes[kMaxModes];
+    const UINT count = mode_sizes(current, sizes);
+    for (UINT i = 0; modes && i < count && i < capacity; ++i) {
+        modes[i] = {};
+        modes[i].Size = sizeof modes[i];
+        fill_signal_info(modes[i].TargetVideoSignalInfo.targetVideoSignalInfo, sizes[i], false);
+    }
+    return count;
+}
+
+// Lays the session out as one monitor of the device's size: a remote
+// session's layout is the driver's to say, as an RDP client's monitors are.
+NTSTATUS apply_layout(DeviceContext* ctx)
+{
+    IDDCX_DISPLAYCONFIGPATH path{};
+    path.Size = sizeof path;
+    path.MonitorObject = ctx->monitor;
+    path.Position = {0, 0};
+    path.Resolution = {ctx->size.width, ctx->size.height};
+    path.Rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+    path.RefreshRate = {kRefresh, 1};
+    path.VSyncFreqDivider = 1;
+    path.MonitorScaleFactor = 100;
+    IDARG_IN_ADAPTERDISPLAYCONFIGUPDATE update{};
+    update.PathCount = 1;
+    update.pPaths = &path;
+    NTSTATUS status = IddCxAdapterDisplayConfigUpdate(ctx->adapter, &update);
+    log(L"layout %lux%lu: 0x%08lx", ctx->size.width, ctx->size.height, status);
+    return status;
+}
+
+// IOCTL_GHOST_IDD_SET_SIZE: offers the new size first, then lays the
+// session out at it.
+NTSTATUS set_size(DeviceContext* ctx, const GhostIddSize& want)
+{
+    if (!ghost_idd_size_ok(want.width, want.height)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (!ctx->monitor) {
+        // Before the monitor arrives: it arrives at this size.
+        ctx->size = {want.width, want.height};
+        return STATUS_SUCCESS;
+    }
+    if (want.width == ctx->size.width && want.height == ctx->size.height) {
+        return STATUS_SUCCESS;
+    }
+    const Size previous = ctx->size;
+    ctx->size = {want.width, want.height};
+    IDDCX_TARGET_MODE modes[kMaxModes];
+    IDARG_IN_UPDATEMODES update{};
+    update.Reason = IDDCX_UPDATE_REASON_OTHER;
+    update.TargetModeCount = target_modes(ctx->size, modes, kMaxModes);
+    update.pTargetModes = modes;
+    NTSTATUS status = IddCxMonitorUpdateModes(ctx->monitor, &update);
+    if (NT_SUCCESS(status)) {
+        status = apply_layout(ctx);
+    } else {
+        log(L"IddCxMonitorUpdateModes failed: 0x%08lx", status);
+    }
+    if (!NT_SUCCESS(status)) {
+        ctx->size = previous;
+    }
+    return status;
 }
 
 NTSTATUS device_add(WDFDRIVER, PWDFDEVICE_INIT init)
@@ -292,7 +385,9 @@ NTSTATUS device_add(WDFDRIVER, PWDFDEVICE_INIT init)
         log(L"WdfDeviceCreate failed: 0x%08lx", status);
         return status;
     }
-    *WdfObjectGet_DeviceContext(device) = {};
+    DeviceContext* ctx = WdfObjectGet_DeviceContext(device);
+    *ctx = {};
+    ctx->size = kModes[0];
     status = IddCxDeviceInitialize(device);
     log(L"device added (IddCxDeviceInitialize: 0x%08lx)", status);
     return status;
@@ -352,12 +447,20 @@ NTSTATUS device_d0_entry(WDFDEVICE device, WDF_POWER_DEVICE_STATE)
     return STATUS_SUCCESS;
 }
 
-void device_io_control(WDFDEVICE, WDFREQUEST request, size_t output_length, size_t input_length, ULONG code)
+void device_io_control(WDFDEVICE device, WDFREQUEST request, size_t output_length, size_t input_length, ULONG code)
 {
-    // Nothing is defined yet: this says whether anyone (TermService,
-    // ghost-wrds through OnDriverLoad's handle) sends us anything.
-    log(L"IOCTL 0x%08lx (%zu in, %zu out): not supported", code, input_length, output_length);
-    WdfRequestComplete(request, STATUS_NOT_SUPPORTED);
+    if (code != IOCTL_GHOST_IDD_SET_SIZE) {
+        log(L"IOCTL 0x%08lx (%zu in, %zu out): not supported", code, input_length, output_length);
+        WdfRequestComplete(request, STATUS_NOT_SUPPORTED);
+        return;
+    }
+    GhostIddSize* want = nullptr;
+    NTSTATUS status = WdfRequestRetrieveInputBuffer(request, sizeof *want, reinterpret_cast<PVOID*>(&want), nullptr);
+    if (NT_SUCCESS(status)) {
+        status = set_size(WdfObjectGet_DeviceContext(device), *want);
+        log(L"set size %ux%u: 0x%08lx", want->width, want->height, status);
+    }
+    WdfRequestComplete(request, status);
 }
 
 NTSTATUS adapter_init_finished(IDDCX_ADAPTER adapter, const IDARG_IN_ADAPTER_INIT_FINISHED* args)
@@ -403,22 +506,7 @@ NTSTATUS adapter_init_finished(IDDCX_ADAPTER adapter, const IDARG_IN_ADAPTER_INI
     log(L"monitor arrived: adapter %08lx:%08lx, target %u", arrival.OsAdapterLuid.HighPart,
         arrival.OsAdapterLuid.LowPart, arrival.OsTargetId);
 
-    // A remote session's layout is the driver's to say, as an RDP client's
-    // monitors are: one monitor, at the first mode.
-    IDDCX_DISPLAYCONFIGPATH path{};
-    path.Size = sizeof path;
-    path.MonitorObject = created.MonitorObject;
-    path.Position = {0, 0};
-    path.Resolution = {kModes[0].width, kModes[0].height};
-    path.Rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
-    path.RefreshRate = {kRefresh, 1};
-    path.VSyncFreqDivider = 1;
-    path.MonitorScaleFactor = 100;
-    IDARG_IN_ADAPTERDISPLAYCONFIGUPDATE update{};
-    update.PathCount = 1;
-    update.pPaths = &path;
-    status = IddCxAdapterDisplayConfigUpdate(adapter, &update);
-    log(L"display config %lux%lu: 0x%08lx", kModes[0].width, kModes[0].height, status);
+    apply_layout(WdfObjectGet_DeviceContext(device));
     return STATUS_SUCCESS;
 }
 
@@ -436,7 +524,7 @@ NTSTATUS parse_monitor_description(const IDARG_IN_PARSEMONITORDESCRIPTION* in, I
 {
     // Only for a monitor with a description, which ours hasn't; the same
     // modes regardless.
-    out->MonitorModeBufferOutputCount = monitor_modes(nullptr, 0);
+    out->MonitorModeBufferOutputCount = monitor_modes(kModes[0], nullptr, 0);
     out->PreferredMonitorModeIdx = 0;
     if (in->MonitorModeBufferInputCount == 0) {
         return STATUS_SUCCESS;
@@ -444,14 +532,15 @@ NTSTATUS parse_monitor_description(const IDARG_IN_PARSEMONITORDESCRIPTION* in, I
     if (in->MonitorModeBufferInputCount < out->MonitorModeBufferOutputCount) {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    monitor_modes(in->pMonitorModes, in->MonitorModeBufferInputCount);
+    monitor_modes(kModes[0], in->pMonitorModes, in->MonitorModeBufferInputCount);
     return STATUS_SUCCESS;
 }
 
-NTSTATUS monitor_default_modes(IDDCX_MONITOR, const IDARG_IN_GETDEFAULTDESCRIPTIONMODES* in,
+NTSTATUS monitor_default_modes(IDDCX_MONITOR monitor, const IDARG_IN_GETDEFAULTDESCRIPTIONMODES* in,
                                IDARG_OUT_GETDEFAULTDESCRIPTIONMODES* out)
 {
-    out->DefaultMonitorModeBufferOutputCount = monitor_modes(nullptr, 0);
+    const Size current = monitor_device(monitor)->size;
+    out->DefaultMonitorModeBufferOutputCount = monitor_modes(current, nullptr, 0);
     out->PreferredMonitorModeIdx = 0;
     if (in->DefaultMonitorModeBufferInputCount == 0) {
         return STATUS_SUCCESS;
@@ -459,13 +548,14 @@ NTSTATUS monitor_default_modes(IDDCX_MONITOR, const IDARG_IN_GETDEFAULTDESCRIPTI
     if (in->DefaultMonitorModeBufferInputCount < out->DefaultMonitorModeBufferOutputCount) {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    monitor_modes(in->pDefaultMonitorModes, in->DefaultMonitorModeBufferInputCount);
+    monitor_modes(current, in->pDefaultMonitorModes, in->DefaultMonitorModeBufferInputCount);
     return STATUS_SUCCESS;
 }
 
-NTSTATUS monitor_query_target_modes(IDDCX_MONITOR, const IDARG_IN_QUERYTARGETMODES* in, IDARG_OUT_QUERYTARGETMODES* out)
+NTSTATUS monitor_query_target_modes(IDDCX_MONITOR monitor, const IDARG_IN_QUERYTARGETMODES* in, IDARG_OUT_QUERYTARGETMODES* out)
 {
-    const UINT count = ARRAYSIZE(kModes);
+    const Size current = monitor_device(monitor)->size;
+    const UINT count = target_modes(current, nullptr, 0);
     out->TargetModeBufferOutputCount = count;
     if (in->TargetModeBufferInputCount == 0) {
         return STATUS_SUCCESS;
@@ -473,11 +563,7 @@ NTSTATUS monitor_query_target_modes(IDDCX_MONITOR, const IDARG_IN_QUERYTARGETMOD
     if (in->TargetModeBufferInputCount < count) {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    for (UINT i = 0; i < count; ++i) {
-        in->pTargetModes[i] = {};
-        in->pTargetModes[i].Size = sizeof in->pTargetModes[i];
-        fill_signal_info(in->pTargetModes[i].TargetVideoSignalInfo.targetVideoSignalInfo, kModes[i], false);
-    }
+    target_modes(current, in->pTargetModes, in->TargetModeBufferInputCount);
     return STATUS_SUCCESS;
 }
 

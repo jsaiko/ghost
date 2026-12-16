@@ -1,4 +1,4 @@
-﻿# SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
+# SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 # SPDX-License-Identifier: GPL-3.0-only
 
 # shade, the Windows host (README.md). Built only on Windows, with
