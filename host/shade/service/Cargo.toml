@@ -1,0 +1,44 @@
+[package]
+name = "shade"
+version = "0.6.68"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "shade.exe: the Windows host's service -- lobby, sign-in, session tokens"
+
+# Its own workspace: shade is independent of the Linux host's (host/Cargo.toml).
+[workspace]
+
+[[bin]]
+name = "shade"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+hmac = "0.12"
+prost = "0.13"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rand = "0.9"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+sha2 = "0.10"
+socket2 = "0.5"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "sync", "time", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zeroize = "1"
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_System_Console",
+  "Win32_System_Threading",
+] }
+
+[build-dependencies]
+prost-build = "0.13"
+protox = "0.7"
+
+[profile.release]
+debug = true

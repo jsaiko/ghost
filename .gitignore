@@ -1,6 +1,7 @@
 /build/
 /build-*/
 /host/target/
+/host/shade/service/target/
 client/spectre-qt/build/
 client/spectre-qt/.qtcreator/
 *.o

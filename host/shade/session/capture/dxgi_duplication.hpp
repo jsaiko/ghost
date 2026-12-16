@@ -1,0 +1,38 @@
+// SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Desktop Duplication (IDXGIOutputDuplication) of the primary output. It
+// wakes only when the desktop or the pointer changes, and reports the
+// pointer's shape and position separately from the picture. Frames are
+// read back to system memory for the software encoder; a hardware encoder
+// will take the texture directly.
+#pragma once
+
+#include "session/capture/frame_source.hpp"
+
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <wrl/client.h>
+
+namespace shade {
+
+class DxgiDuplicationSource : public FrameSource {
+public:
+	const char *name() const override { return "dxgi-duplication"; }
+	bool open(std::string *error) override;
+	Status capture(int timeout_ms, CaptureResult *result) override;
+	RECT output_rect() const override { return rect_; }
+
+private:
+	bool read_back(ID3D11Texture2D *texture);
+	void read_pointer_shape(UINT size);
+
+	Microsoft::WRL::ComPtr<ID3D11Device> device_;
+	Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+	Microsoft::WRL::ComPtr<IDXGIOutputDuplication> dup_;
+	Microsoft::WRL::ComPtr<ID3D11Texture2D> staging_;
+	RECT rect_{};
+	std::vector<uint8_t> shape_buf_;
+};
+
+} // namespace shade

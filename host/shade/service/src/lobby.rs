@@ -1,0 +1,222 @@
+// SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! The lobby (gdp-spec.md §4): one connection, one stream, a strict
+//! exchange. LobbyHello, a password round, SessionList, SessionOpen, and a
+//! Redirect to the user's session -- or a LobbyError and the same close code.
+
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use quinn::{Connection, RecvStream, SendStream, VarInt};
+use zeroize::Zeroizing;
+
+use crate::auth::{self, Account};
+use crate::framing::{read_frame, write_frame, FrameError, MAX_FRAME, MAX_PRE_AUTH_FRAME};
+use crate::proto::lobby::{
+    lobby_envelope::Msg, AuthChallenge, AuthMethod, LobbyEnvelope, LobbyError, LobbyErrorCode, Redirect,
+    SessionInfo, SessionList, SessionType,
+};
+use crate::sessions::{now_unix, Sessions};
+use crate::token;
+
+/// §4.4: authentication must finish this long after the connection arrives.
+const AUTH_DEADLINE: Duration = Duration::from_secs(120);
+/// A failed password costs the client this long, which slows guessing down.
+const FAILURE_DELAY: Duration = Duration::from_secs(2);
+
+/// The one session type this host offers: the Windows desktop.
+const DESKTOP_TYPE: &str = "desktop";
+const DESKTOP_NAME: &str = "Windows desktop";
+
+pub struct Lobby {
+    pub sessions: Arc<Sessions>,
+    /// Until the TermService provider exists, sessions start as this
+    /// service's own user: nobody else can be served.
+    pub only_account: Option<Account>,
+}
+
+/// Why the exchange ended early: the code to send and close with.
+struct Fail {
+    code: LobbyErrorCode,
+    message: String,
+    /// Before authentication a malformed or oversized frame ends the
+    /// connection with no LobbyError (§4.4).
+    send_message: bool,
+}
+
+impl Fail {
+    fn new(code: LobbyErrorCode, message: impl Into<String>) -> Self {
+        Fail { code, message: message.into(), send_message: true }
+    }
+    fn silent(code: LobbyErrorCode) -> Self {
+        Fail { code, message: String::new(), send_message: false }
+    }
+}
+
+fn frame_fail(e: FrameError) -> Fail {
+    match e {
+        FrameError::Closed => Fail::silent(LobbyErrorCode::LobbyErrorUnspecified),
+        FrameError::TooLarge => Fail::silent(LobbyErrorCode::LobbyErrorFrameTooLarge),
+        FrameError::Malformed => Fail::silent(LobbyErrorCode::LobbyErrorMalformedFrame),
+    }
+}
+
+async fn send(stream: &mut SendStream, msg: Msg) -> Result<(), Fail> {
+    write_frame(stream, &LobbyEnvelope { msg: Some(msg) })
+        .await
+        .map_err(|_| Fail::silent(LobbyErrorCode::LobbyErrorUnspecified))
+}
+
+async fn recv(stream: &mut RecvStream, max: usize) -> Result<Msg, Fail> {
+    let env: LobbyEnvelope = read_frame(stream, max).await.map_err(frame_fail)?;
+    env.msg.ok_or_else(|| Fail::silent(LobbyErrorCode::LobbyErrorMalformedFrame))
+}
+
+impl Lobby {
+    pub async fn serve(self: Arc<Self>, conn: Connection) {
+        let peer = conn.remote_address();
+        let (mut tx, mut rx) = match conn.accept_bi().await {
+            Ok(streams) => streams,
+            Err(_) => return,
+        };
+        let result = self.exchange(&mut tx, &mut rx, &peer.to_string()).await;
+        let code = match result {
+            Ok(()) => 0u32,
+            Err(fail) => {
+                if fail.send_message {
+                    let _ = send(
+                        &mut tx,
+                        Msg::Error(LobbyError { code: fail.code as i32, message: fail.message.clone() }),
+                    )
+                    .await;
+                }
+                if !fail.message.is_empty() {
+                    tracing::info!("{peer}: {:?}: {}", fail.code, fail.message);
+                }
+                fail.code as u32
+            }
+        };
+        // Let the last frame reach the client before the close (§4.2).
+        let _ = tx.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(2), tx.stopped()).await;
+        conn.close(VarInt::from_u32(code), b"");
+    }
+
+    async fn exchange(&self, tx: &mut SendStream, rx: &mut RecvStream, peer: &str) -> Result<(), Fail> {
+        let account = tokio::time::timeout(AUTH_DEADLINE, self.authenticate(tx, rx, peer))
+            .await
+            .map_err(|_| Fail::silent(LobbyErrorCode::LobbyErrorAuthFailed))??;
+
+        if let Some(only) = &self.only_account {
+            if only.sid != account.sid {
+                return Err(Fail::new(
+                    LobbyErrorCode::LobbyErrorSessionStartFailed,
+                    format!(
+                        "this host serves only {} until shade is installed as a service",
+                        only.name
+                    ),
+                ));
+            }
+        }
+
+        // §4.6: the user's session, if running, and what can be started.
+        let running = self.sessions.find(&account.sid);
+        let list = SessionList {
+            sessions: running
+                .iter()
+                .map(|s| SessionInfo {
+                    session_id: s.id.clone(),
+                    started_at_unix: s.started_at_unix,
+                    last_active_unix: s.last_active_unix.load(Ordering::SeqCst),
+                    session_type: s.session_type.clone(),
+                    viewer_attached: s.viewer_attached.load(Ordering::SeqCst),
+                })
+                .collect(),
+            available_types: vec![SessionType { id: DESKTOP_TYPE.into(), name: DESKTOP_NAME.into() }],
+            default_type: DESKTOP_TYPE.into(),
+        };
+        send(tx, Msg::SessionList(list)).await?;
+
+        let session_type = match recv(rx, MAX_FRAME).await? {
+            Msg::SessionOpen(open) if open.session_type.is_empty() => DESKTOP_TYPE.to_string(),
+            Msg::SessionOpen(open) if open.session_type == DESKTOP_TYPE => open.session_type,
+            Msg::SessionOpen(open) => {
+                return Err(Fail::new(
+                    LobbyErrorCode::LobbyErrorUnknownSessionType,
+                    format!("unknown session type {:?}", open.session_type),
+                ))
+            }
+            _ => return Err(Fail::silent(LobbyErrorCode::LobbyErrorMalformedFrame)),
+        };
+
+        let session = self.sessions.ensure(&account, &session_type).await.map_err(|e| {
+            let code = if e.code == crate::sessions::HOST_FULL {
+                LobbyErrorCode::LobbyErrorHostFull
+            } else {
+                LobbyErrorCode::LobbyErrorSessionStartFailed
+            };
+            Fail::new(code, e.message)
+        })?;
+
+        // §4.7, §4.8.
+        let expiry = now_unix() + token::TOKEN_LIFETIME_SECS;
+        let redirect = Redirect {
+            host: String::new(),
+            port: session.port as u32,
+            token: token::mint(&session.secret, account.rid, expiry),
+            expiry_unix: expiry,
+            cert_sha256: session.cert_sha256.clone(),
+        };
+        session.last_active_unix.store(now_unix(), Ordering::SeqCst);
+        send(tx, Msg::Redirect(redirect)).await?;
+        tracing::info!("{peer}: {} redirected to session {} on port {}", account.name, session.id, session.port);
+        Ok(())
+    }
+
+    /// §4.3-§4.5: LobbyHello, then one password prompt.
+    async fn authenticate(&self, tx: &mut SendStream, rx: &mut RecvStream, peer: &str) -> Result<Account, Fail> {
+        let hello = match recv(rx, MAX_PRE_AUTH_FRAME).await? {
+            Msg::Hello(h) => h,
+            _ => return Err(Fail::silent(LobbyErrorCode::LobbyErrorMalformedFrame)),
+        };
+        if hello.protocol_version != gdp_wire_version() {
+            return Err(Fail::new(
+                LobbyErrorCode::LobbyErrorVersionMismatch,
+                format!("protocol version {} is not supported", hello.protocol_version),
+            ));
+        }
+        tracing::info!("{peer}: login for {:?} ({})", hello.username, hello.client_id);
+        if hello.auth_method != AuthMethod::Password as i32 {
+            return Err(Fail::new(LobbyErrorCode::LobbyErrorAuthFailed, "authentication failed"));
+        }
+
+        send(tx, Msg::AuthChallenge(AuthChallenge { prompt: "Password: ".into(), echo_input: false })).await?;
+        let password = match recv(rx, MAX_PRE_AUTH_FRAME).await? {
+            Msg::AuthResponse(r) => Zeroizing::new(r.response),
+            _ => return Err(Fail::silent(LobbyErrorCode::LobbyErrorMalformedFrame)),
+        };
+
+        let name = hello.username.clone();
+        let account = tokio::task::spawn_blocking(move || auth::check_password(&name, &password))
+            .await
+            .ok()
+            .flatten();
+        match account {
+            Some(a) => {
+                tracing::info!("{peer}: {} signed in ({})", a.name, a.sid);
+                Ok(a)
+            }
+            None => {
+                tokio::time::sleep(FAILURE_DELAY).await;
+                Err(Fail::new(LobbyErrorCode::LobbyErrorAuthFailed, "authentication failed"))
+            }
+        }
+    }
+}
+
+/// gdp-spec.md §4.3: LobbyHello.protocol_version.
+fn gdp_wire_version() -> u32 {
+    1
+}

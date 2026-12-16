@@ -1,0 +1,309 @@
+// SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
+// SPDX-License-Identifier: GPL-3.0-only
+
+// shade-probe: a headless GDP client for testing shade on a machine that
+// can't run spectre (no GPU, no Vulkan). It connects as spectre would
+// (gdp-spec.md §6), pins the certificate, presents a token, reassembles
+// the video and writes it to an Annex B .h264 file, sending StatsReports
+// so the host sees a live viewer. It prints what it got.
+//
+// Straight to a session (§6.11):
+//   shade-probe -h HOST -p PORT -P SHA256 -t TOKEN [options]
+// Through the lobby (§4), as spectre-qt does, then to the session:
+//   shade-probe -h HOST -L LOBBY_PORT -K LOBBY_SHA256 -u USER [options]
+// with the password in SHADE_PROBE_PASSWORD (never on a command line).
+//
+// Options: -s SECONDS (default 5), -o FILE (default probe.h264), -m to move
+// the host's pointer to the middle of the output once, checking input.
+
+#include "gdp/clock.hpp"
+#include "gdp/datagram.hpp"
+#include "gdp/framing.hpp"
+#include "gdp/lobby_client.hpp"
+#include "gdp/transport.hpp"
+#include "gdp/version.hpp"
+#include "gdp/video_reassembler.hpp"
+#include "session.pb.h"
+
+#include <windows.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+namespace gs = gdp::session;
+
+namespace {
+
+void usage() {
+	fprintf(stderr,
+		"usage: shade-probe -h HOST -p PORT -P SHA256 -t TOKEN [-s SECONDS] [-o FILE] [-m]\n"
+		"       shade-probe -h HOST -L LOBBY_PORT -K LOBBY_SHA256 -u USER [-s SECONDS] [-o FILE] [-m]\n"
+		"         (password in SHADE_PROBE_PASSWORD)\n");
+}
+
+struct Target {
+	std::string host;
+	uint16_t port = 0;
+	std::string pin;
+	std::string token;
+};
+
+// gdp-spec.md §4: LobbyHello, the password, SessionOpen, Redirect.
+bool lobby_login(const std::string &host, uint16_t port, const std::string &pin, const std::string &user,
+	const std::string &password, Target *out) {
+	gdp::LobbyClient lobby;
+	bool done = false;
+	bool ok = false;
+	lobby.on_certificate = [&](const std::string &sha256) {
+		if (sha256 != pin) {
+			fprintf(stderr, "lobby certificate %s is not the pinned one\n", sha256.c_str());
+			return false;
+		}
+		return true;
+	};
+	lobby.on_auth_prompt = [&](const std::string &prompt, bool echo) {
+		printf("lobby asks: \"%s\" (echo %d)\n", prompt.c_str(), echo);
+		lobby.respond(password);
+	};
+	lobby.on_session_list = [&](const gdp::SessionListInfo &list) {
+		printf("session list: %zu running, %zu types, default \"%s\"\n", list.running.size(), list.types.size(),
+			list.default_type.c_str());
+		lobby.open_session("");
+	};
+	lobby.on_redirect = [&](const std::string &rhost, uint16_t rport, const std::string &token, int64_t expiry,
+							 const std::string &cert) {
+		printf("redirect to %s port %u, token of %zu characters, expires %lld, session certificate %s\n",
+			rhost.empty() ? "(the lobby's host)" : rhost.c_str(), rport, token.size(), (long long)expiry,
+			cert.c_str());
+		out->host = rhost.empty() ? host : rhost;
+		out->port = rport;
+		out->token = token;
+		out->pin = cert;
+		ok = true;
+		done = true;
+	};
+	lobby.on_error = [&](const std::string &message) {
+		fprintf(stderr, "lobby error: %s (code %llu)\n", message.c_str(), (unsigned long long)lobby.error_code());
+		done = true;
+	};
+	if (!lobby.connect(host, port, user)) {
+		fprintf(stderr, "cannot connect to the lobby\n");
+		return false;
+	}
+	uint64_t start = gdp::monotonic_us();
+	while (!done && gdp::monotonic_us() - start < 30'000'000) {
+		Sleep(2);
+		lobby.dispatch();
+	}
+	return ok;
+}
+
+int run_session(const Target &target, int seconds, const std::string &out_path, bool move_pointer) {
+	FILE *out = nullptr;
+	if (fopen_s(&out, out_path.c_str(), "wb") != 0 || !out) {
+		fprintf(stderr, "cannot write %s\n", out_path.c_str());
+		return 1;
+	}
+
+	gdp::Transport transport;
+	std::unique_ptr<gdp::Connection> conn = transport.connect(target.host, target.port, gdp::kAlpn);
+	gdp::Stream *control = nullptr;
+	gdp::Stream *input = nullptr;
+	gdp::FrameReader reader;
+	gdp::VideoFrameReassembler reassembler;
+	bool accepted = false;
+	bool done = false;
+	uint32_t frames = 0, keyframes = 0, highest = 0, cursor_shapes = 0;
+	uint64_t video_bytes = 0;
+	bool have_highest = false;
+	bool wrote_keyframe = false;
+	uint64_t first_frame_us = 0, last_frame_us = 0, accept_us = 0;
+
+	conn->on_state_changed = [&](gdp::ConnectionState st) {
+		if (st == gdp::ConnectionState::kConnected) {
+			if (conn->peer_certificate_sha256() != target.pin) {
+				fprintf(stderr, "certificate %s is not the pinned one\n", conn->peer_certificate_sha256().c_str());
+				conn->close(0);
+				done = true;
+				return;
+			}
+			control = conn->open_control_stream();
+			input = conn->open_input_stream();
+			control->on_data = [&](const uint8_t *data, size_t len) {
+				gs::ControlEnvelope env;
+				reader.feed_and_drain(data, len, &env, [&] {
+					if (env.has_accept()) {
+						const gs::SessionAccept &a = env.accept();
+						accepted = true;
+						accept_us = gdp::monotonic_us();
+						const gs::DisplayDescriptor &d = a.outputs(0).display();
+						printf("accepted: codec %s, %ux%u @ %.2f Hz, encoder %s, user %s on %s, caps:", a.codec().c_str(),
+							d.width(), d.height(), d.refresh_mhz() / 1000.0, a.encoder().c_str(), a.host_user().c_str(),
+							a.host_name().c_str());
+						for (const auto &c : a.capabilities()) {
+							printf(" %s", c.c_str());
+						}
+						printf("\n");
+						if (move_pointer) {
+							gs::InputEnvelope ie;
+							ie.set_client_time_us(gdp::monotonic_us());
+							ie.mutable_pointer_motion()->set_dx(0.5);
+							ie.mutable_pointer_motion()->set_dy(0.5);
+							ie.mutable_pointer_motion()->set_absolute(true);
+							input->send_message(ie);
+						}
+					} else if (env.has_cursor_shape()) {
+						cursor_shapes++;
+						printf("cursor shape %ux%u hotspot %u,%u (%zu bytes)\n", env.cursor_shape().width(),
+							env.cursor_shape().height(), env.cursor_shape().hotspot_x(), env.cursor_shape().hotspot_y(),
+							env.cursor_shape().argb8888().size());
+					} else if (env.has_displays_changed()) {
+						printf("displays changed\n");
+					}
+					return true;
+				});
+			};
+			gs::ControlEnvelope env;
+			gs::SessionHello *hello = env.mutable_hello();
+			hello->set_token(target.token);
+			hello->add_codecs("h264");
+			hello->add_capabilities("color");
+			hello->add_decoders("software");
+			hello->set_client_name("shade-probe");
+			control->send_message(env);
+		} else if (st == gdp::ConnectionState::kShutdown) {
+			fprintf(stderr, "connection closed: %s (code %llu)\n", conn->shutdown_reason().c_str(),
+				(unsigned long long)conn->shutdown_error_code());
+			done = true;
+		}
+	};
+	conn->on_datagram = [&](const uint8_t *data, size_t len, uint64_t) {
+		gdp::VideoDatagramHeader hdr;
+		const uint8_t *payload = nullptr;
+		size_t payload_len = 0;
+		if (!gdp::VideoDatagramHeader::decode(data, len, &hdr, &payload, &payload_len)) {
+			return;
+		}
+		gdp::VideoFrameReassembler::Frame frame;
+		if (!reassembler.push(hdr, payload, payload_len, &frame)) {
+			return;
+		}
+		uint64_t now = gdp::monotonic_us();
+		if (!frames) {
+			first_frame_us = now;
+			printf("first frame %.1f ms after accept, keyframe=%d, %zu bytes\n", (now - accept_us) / 1000.0,
+				frame.keyframe, frame.data.size());
+		}
+		last_frame_us = now;
+		frames++;
+		keyframes += frame.keyframe ? 1 : 0;
+		video_bytes += frame.data.size();
+		highest = frame.frame_id;
+		have_highest = true;
+		if (frame.keyframe || wrote_keyframe) {
+			wrote_keyframe = true;
+			fwrite(frame.data.data(), 1, frame.data.size(), out);
+		}
+	};
+
+	uint64_t start = gdp::monotonic_us();
+	uint64_t next_stats = start + 250'000;
+	while (!done && gdp::monotonic_us() - start < (uint64_t)seconds * 1'000'000) {
+		Sleep(2);
+		transport.dispatch();
+		uint64_t now = gdp::monotonic_us();
+		if (accepted && control && now >= next_stats) {
+			next_stats = now + 250'000;
+			gs::ControlEnvelope env;
+			gs::StatsReport *s = env.mutable_stats();
+			s->set_rtt_us(conn->rtt_us());
+			if (have_highest) {
+				gs::StreamStats *st = s->add_streams();
+				st->set_stream_id(0);
+				st->set_highest_frame_id_acked(highest);
+			}
+			control->send_message(env);
+		}
+	}
+	fclose(out);
+	int exit_code = 1;
+	if (accepted) {
+		double span = (last_frame_us - first_frame_us) / 1e6;
+		printf("received %u frames (%u keyframes), %.1f KiB, %.1f fps over %.1f s, %u cursor shapes, rtt %u us\n",
+			frames, keyframes, video_bytes / 1024.0, span > 0 ? (frames - 1) / span : 0.0, span, cursor_shapes,
+			conn->rtt_us());
+		printf("wrote %s\n", out_path.c_str());
+		exit_code = frames ? 0 : 1;
+	}
+	if (conn && conn->state() != gdp::ConnectionState::kShutdown) {
+		conn->close(0);
+		for (int i = 0; i < 20; ++i) {
+			Sleep(5);
+			transport.dispatch();
+		}
+	}
+	return exit_code;
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+	Target target;
+	target.host = "127.0.0.1";
+	int lobby_port = 0;
+	std::string lobby_pin;
+	std::string user;
+	int seconds = 5;
+	std::string out_path = "probe.h264";
+	bool move_pointer = false;
+	for (int i = 1; i < argc; ++i) {
+		std::string a = argv[i];
+		const char *v = i + 1 < argc ? argv[i + 1] : nullptr;
+		if (a == "-h" && v) {
+			target.host = v, ++i;
+		} else if (a == "-p" && v) {
+			target.port = (uint16_t)atoi(v), ++i;
+		} else if (a == "-P" && v) {
+			target.pin = v, ++i;
+		} else if (a == "-t" && v) {
+			target.token = v, ++i;
+		} else if (a == "-L" && v) {
+			lobby_port = atoi(v), ++i;
+		} else if (a == "-K" && v) {
+			lobby_pin = v, ++i;
+		} else if (a == "-u" && v) {
+			user = v, ++i;
+		} else if (a == "-s" && v) {
+			seconds = atoi(v), ++i;
+		} else if (a == "-o" && v) {
+			out_path = v, ++i;
+		} else if (a == "-m") {
+			move_pointer = true;
+		} else {
+			usage();
+			return 2;
+		}
+	}
+
+	if (lobby_port) {
+		if (lobby_pin.empty() || user.empty()) {
+			usage();
+			return 2;
+		}
+		std::string password;
+		char *env = nullptr;
+		size_t len = 0;
+		if (_dupenv_s(&env, &len, "SHADE_PROBE_PASSWORD") == 0 && env) {
+			password = env;
+			free(env);
+		}
+		if (!lobby_login(target.host, (uint16_t)lobby_port, lobby_pin, user, password, &target)) {
+			return 1;
+		}
+	} else if (!target.port || target.pin.empty() || target.token.empty()) {
+		usage();
+		return 2;
+	}
+	return run_session(target, seconds, out_path, move_pointer);
+}

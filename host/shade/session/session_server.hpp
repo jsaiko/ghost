@@ -1,0 +1,141 @@
+// SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
+// SPDX-License-Identifier: GPL-3.0-only
+
+// The session connection, shade's end (gdp-spec.md §6-§11): one listening
+// port, connections held pending until their SessionHello's token checks
+// out (§6.3), one viewer at a time with take-over (§6.4), the handshake
+// (§6.5-§6.7), the control and input streams, and video sent as sliced
+// datagrams (§9).
+//
+// Which tokens are good is the caller's: a static token for a session
+// started by hand (§6.11), a lobby-minted one (§4.8) under the service.
+// Everything runs on the thread that calls poll().
+#pragma once
+
+#include "gdp/clock.hpp"
+#include "gdp/framing.hpp"
+#include "gdp/transport.hpp"
+#include "session/capture/frame_source.hpp" // CursorImage
+
+#include <cstdint>
+#include <functional>
+#include <list>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace gdp::session {
+class ControlEnvelope;
+class InputEnvelope;
+class SessionHello;
+class StatsReport;
+} // namespace gdp::session
+
+namespace shade {
+
+class SessionServer {
+public:
+	using TokenValidator = std::function<bool(const std::string &token)>;
+
+	struct Config {
+		TokenValidator validate_token;
+		std::string host_user;
+		std::string host_name;
+		std::string encoder_name = "software";
+		uint32_t bitrate_ceiling_bps = 20'000'000;
+		// What the encoder can make, in the host's order of preference.
+		std::vector<std::string> codecs = {"h264"};
+		// Capabilities this host implements (gdp-spec.md §6.7).
+		std::vector<std::string> capabilities = {"color"};
+	};
+
+	// What the session does with a viewer: the video pipeline and input.
+	struct Hooks {
+		// A viewer was accepted with these terms; `bt709` is whether "color"
+		// is in effect. Start capturing: the first frame must be a keyframe.
+		std::function<void(bool bt709)> viewer_attached;
+		std::function<void()> viewer_detached;
+		std::function<void()> keyframe_requested;
+		// The output size the session reports; asked at accept time.
+		std::function<void(int *width, int *height, uint32_t *refresh_mhz)> output_size;
+		std::function<void(const gdp::session::InputEnvelope &)> input;
+	};
+
+	SessionServer(Config config, Hooks hooks);
+	~SessionServer();
+
+	bool listen(uint16_t port, const std::string &cert_file, const std::string &key_file, bool *address_in_use);
+
+	// Runs the transport's callbacks and the pending connections' deadlines.
+	void poll();
+
+	bool active() const { return viewer_ != nullptr && viewer_->accepted; }
+
+	// Sends one encoded frame (§9) on stream 0. A frame of a new size is
+	// announced with DisplaysChanged first (§7.2). No-op without a viewer.
+	void send_video_frame(const std::vector<uint8_t> &data, bool keyframe, int64_t capture_us, int width,
+		int height);
+	void send_cursor_shape(const CursorImage &cursor);
+	// Sent only while the client moves the pointer relatively (§7.4).
+	void send_cursor_position(double x, double y);
+
+	// Ends the viewer's connection with `code` (gdp-spec.md §12).
+	void close_viewer(uint64_t code);
+
+private:
+	struct Pending {
+		std::unique_ptr<gdp::Connection> conn;
+		gdp::Stream *control = nullptr;
+		gdp::Stream *input = nullptr;
+		gdp::FrameReader reader;
+		uint64_t deadline_us = 0;
+		std::string source;
+		// Its SessionHello, once read; acted on in poll().
+		std::unique_ptr<gdp::session::SessionHello> hello;
+		bool done = false; // promoted or closed; erased on the next poll()
+	};
+	struct Viewer {
+		std::unique_ptr<gdp::Connection> conn;
+		gdp::Stream *control = nullptr;
+		gdp::Stream *input = nullptr;
+		gdp::FrameReader control_reader;
+		gdp::FrameReader input_reader;
+		bool accepted = false;
+		bool closed = false;
+		bool bt709 = false;
+		gdp::SessionClock clock;
+		uint32_t next_frame_id = 0;
+		uint32_t last_keyframe_id = 0;
+		bool sent_keyframe = false;
+		int announced_width = 0;
+		int announced_height = 0;
+		uint32_t refresh_mhz = 60000;
+		// Loss repair (§7.5): the newest lost frame already acted on.
+		bool have_reported_loss = false;
+		uint32_t newest_lost = 0;
+		uint64_t last_repair_us = 0;
+		bool relative_pointer = false;
+		std::string client_name;
+	};
+
+	void on_new_connection(std::unique_ptr<gdp::Connection> conn);
+	void on_pending_hello(Pending *p, const gdp::session::SessionHello &hello);
+	void accept_viewer(Pending *p, const gdp::session::SessionHello &hello, const std::string &codec);
+	void on_control(const gdp::session::ControlEnvelope &env);
+	void on_input(const gdp::session::InputEnvelope &env);
+	void on_stats(const gdp::session::StatsReport &stats);
+	void send_displays_changed();
+	void send_control(const google::protobuf::MessageLite &env);
+	void detach_viewer(const char *why);
+	void enforce_pending_limits(const std::string &source);
+
+	Config config_;
+	Hooks hooks_;
+	gdp::Transport transport_;
+	std::list<std::unique_ptr<Pending>> pending_;
+	std::unique_ptr<Viewer> viewer_;
+	CursorImage cursor_; // the latest shape, resent to each new viewer
+	bool have_cursor_ = false;
+};
+
+} // namespace shade
