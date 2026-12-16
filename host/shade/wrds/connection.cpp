@@ -432,8 +432,20 @@ HRESULT Connection::GetProtocolStatus(WRDS_PROTOCOL_STATUS* status)
 
 HRESULT Connection::GetLastInputTime(ULONG64* time)
 {
-    (void)time;
-    return E_NOTIMPL;
+    // TermService asks this for any query of the session's WinStation
+    // information (qwinsta, quser, WTSQuerySessionInformation's
+    // WTSConnectState ...), and fails them all with
+    // ERROR_CALL_NOT_IMPLEMENTED without it. A GDP viewer's input reaches
+    // the session through shade-session, not here, so: now, never idle --
+    // rather than idle since the connection, which an idle-time limit
+    // would disconnect someone at work for.
+    if (!time) {
+        return E_POINTER;
+    }
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    *time = (static_cast<ULONG64>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+    return S_OK;
 }
 
 HRESULT Connection::SetErrorInfo(ULONG error)

@@ -364,6 +364,79 @@ impl Link {
     pub async fn disconnect(&mut self) -> Result<()> {
         self.send(&[2u8]).await
     }
+
+    /// Keeps the connection open, following it, until the Held is dropped
+    /// (which disconnects the session) or TermService closes it.
+    pub fn hold(mut self, label: String) -> Held {
+        let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    event = self.next_event() => match event {
+                        Ok(Some(Event::Trace(text))) => tracing::debug!("{label}: {text}"),
+                        Ok(Some(Event::Disconnected)) => tracing::info!("{label}: TermService disconnected the session"),
+                        Ok(Some(Event::Failed { hresult, text })) => {
+                            tracing::info!("{label}: failed: 0x{hresult:08x} {text}")
+                        }
+                        Ok(Some(Event::Closed)) | Ok(None) => {
+                            tracing::info!("{label}: TermService closed the connection");
+                            break;
+                        }
+                        Ok(Some(_)) => {}
+                        Err(e) => {
+                            tracing::info!("{label}: {e:#}");
+                            break;
+                        }
+                    },
+                    _ = &mut stopped => {
+                        // Closing the pipe would do too; this says so.
+                        let _ = self.disconnect().await;
+                        break;
+                    }
+                }
+            }
+        });
+        Held { _stop: stop }
+    }
+}
+
+/// A connection Link::hold follows; dropping it disconnects the session.
+pub struct Held {
+    _stop: tokio::sync::oneshot::Sender<()>,
+}
+
+/// How long TermService has to sign a user in: a first sign-in creates
+/// their profile, which takes a while.
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Asks TermService, through the provider, to sign the user in: to a new
+/// Windows session, or their disconnected one. The connection, which keeps
+/// the session connected for as long as it's open, and the session's id.
+pub async fn sign_in(request: &ConnectRequest) -> Result<(Link, u32)> {
+    let mut link = Link::connect(request).await?;
+    let mut failure = None;
+    let wait = async {
+        loop {
+            match link.next_event().await? {
+                Some(Event::LoggedOn { session_id, .. }) => return Ok(session_id),
+                Some(Event::Trace(text)) => tracing::debug!("signing in {}: {text}", request.user),
+                Some(Event::SessionId(id)) => tracing::info!("signing in {}: TermService created session {id}", request.user),
+                Some(Event::Failed { hresult, text }) => failure = Some(format!("{text} (0x{hresult:08x})")),
+                // Reconnecting someone, TermService signs them in to a new
+                // session, disconnects the connection from it and moves it
+                // to their old one: only Closed is the end.
+                Some(Event::Disconnected) => {}
+                Some(Event::Closed) | None => match failure.take() {
+                    Some(why) => bail!("Windows refused the session: {why}"),
+                    None => bail!("Windows closed the connection before signing {} in", request.user),
+                },
+            }
+        }
+    };
+    let session_id = tokio::time::timeout(SIGN_IN_TIMEOUT, wait)
+        .await
+        .map_err(|_| anyhow!("Windows did not sign {} in within {}s", request.user, SIGN_IN_TIMEOUT.as_secs()))??;
+    Ok((link, session_id))
 }
 
 // --- shade wrds test ---

@@ -18,7 +18,7 @@ use crate::proto::lobby::{
     lobby_envelope::Msg, AuthChallenge, AuthMethod, LobbyEnvelope, LobbyError, LobbyErrorCode, Redirect,
     SessionInfo, SessionList, SessionType,
 };
-use crate::sessions::{now_unix, Sessions};
+use crate::sessions::{now_unix, Credentials, Sessions};
 use crate::token;
 
 /// §4.4: authentication must finish this long after the connection arrives.
@@ -32,8 +32,8 @@ const DESKTOP_NAME: &str = "Windows desktop";
 
 pub struct Lobby {
     pub sessions: Arc<Sessions>,
-    /// Until the TermService provider exists, sessions start as this
-    /// service's own user: nobody else can be served.
+    /// Under `shade serve`, sessions start as this process's own user:
+    /// nobody else can be served. The service serves everyone.
     pub only_account: Option<Account>,
 }
 
@@ -81,7 +81,7 @@ impl Lobby {
             Ok(streams) => streams,
             Err(_) => return,
         };
-        let result = self.exchange(&mut tx, &mut rx, &peer.to_string()).await;
+        let result = self.exchange(&mut tx, &mut rx, &peer.to_string(), peer.ip().to_canonical().to_string()).await;
         let code = match result {
             Ok(()) => 0u32,
             Err(fail) => {
@@ -104,8 +104,8 @@ impl Lobby {
         conn.close(VarInt::from_u32(code), b"");
     }
 
-    async fn exchange(&self, tx: &mut SendStream, rx: &mut RecvStream, peer: &str) -> Result<(), Fail> {
-        let account = tokio::time::timeout(AUTH_DEADLINE, self.authenticate(tx, rx, peer))
+    async fn exchange(&self, tx: &mut SendStream, rx: &mut RecvStream, peer: &str, client_ip: String) -> Result<(), Fail> {
+        let (account, password) = tokio::time::timeout(AUTH_DEADLINE, self.authenticate(tx, rx, peer))
             .await
             .map_err(|_| Fail::silent(LobbyErrorCode::LobbyErrorAuthFailed))??;
 
@@ -151,7 +151,12 @@ impl Lobby {
             _ => return Err(Fail::silent(LobbyErrorCode::LobbyErrorMalformedFrame)),
         };
 
-        let session = self.sessions.ensure(&account, &session_type).await.map_err(|e| {
+        // The password stays only until the session is up: signing the
+        // user in to Windows, if they have no session there, takes it.
+        let credentials = Credentials { password, client_address: client_ip };
+        let started = self.sessions.ensure(&account, &session_type, Some(&credentials)).await;
+        drop(credentials);
+        let session = started.map_err(|e| {
             let code = if e.code == crate::sessions::HOST_FULL {
                 LobbyErrorCode::LobbyErrorHostFull
             } else {
@@ -175,8 +180,14 @@ impl Lobby {
         Ok(())
     }
 
-    /// §4.3-§4.5: LobbyHello, then one password prompt.
-    async fn authenticate(&self, tx: &mut SendStream, rx: &mut RecvStream, peer: &str) -> Result<Account, Fail> {
+    /// §4.3-§4.5: LobbyHello, then one password prompt. The account, and
+    /// the password that signed it in.
+    async fn authenticate(
+        &self,
+        tx: &mut SendStream,
+        rx: &mut RecvStream,
+        peer: &str,
+    ) -> Result<(Account, Zeroizing<String>), Fail> {
         let hello = match recv(rx, MAX_PRE_AUTH_FRAME).await? {
             Msg::Hello(h) => h,
             _ => return Err(Fail::silent(LobbyErrorCode::LobbyErrorMalformedFrame)),
@@ -199,14 +210,15 @@ impl Lobby {
         };
 
         let name = hello.username.clone();
-        let account = tokio::task::spawn_blocking(move || auth::check_password(&name, &password))
+        let checked = password.clone();
+        let account = tokio::task::spawn_blocking(move || auth::check_password(&name, &checked))
             .await
             .ok()
             .flatten();
         match account {
             Some(a) => {
                 tracing::info!("{peer}: {} signed in ({})", a.name, a.sid);
-                Ok(a)
+                Ok((a, password))
             }
             None => {
                 tokio::time::sleep(FAILURE_DELAY).await;

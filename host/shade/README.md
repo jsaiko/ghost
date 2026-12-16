@@ -53,10 +53,13 @@ same options as `serve`; run it again to update. `shade uninstall`
 removes it all but the state in `%ProgramData%\ghost\shade` (the host
 certificate, `shade.log`, and each session's log under `logs`).
 
-As the service, shade serves every account that has a connected Windows
-session here (console, RDP or Horizon): it starts `shade-session` in that
-session, as the user. Someone with no connected session is refused until
-`ghost-wrds` can create one.
+As the service, shade serves every account that can sign in here: it
+starts `shade-session` in the user's connected Windows session (console,
+RDP or Horizon), as the user. Someone with no connected session is
+signed in to one through `ghost-wrds` -- a new one, or their disconnected
+one -- with the password they gave the lobby, and the service keeps that
+connection while their session runs. A running session whose Windows
+session got disconnected is reconnected the same way when they come back.
 
 ## ghost-wrds
 

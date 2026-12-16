@@ -12,8 +12,10 @@
 //!
 //! Where it runs is launch.rs's business: as the service, in the user's
 //! own interactive Windows session; under `shade serve`, beside this
-//! process. Creating that Windows session when the user has none is what
-//! the RDS protocol provider (ghost-wrds) is for.
+//! process. When the user has no connected Windows session, the service
+//! has TermService sign them in to one -- new, or their disconnected one --
+//! through the RDS protocol provider (wrds.rs), and keeps that connection
+//! for as long as the session runs.
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -29,6 +31,7 @@ use crate::auth::Account;
 use crate::framing::{read_frame, write_frame};
 use crate::launch::{self, Killer, Writer};
 use crate::proto::control::{service_to_session, session_to_service, ServiceToSession, SessionInit, SessionToService};
+use crate::wrds;
 
 /// How long a starting session has to say it's ready.
 const START_TIMEOUT: Duration = Duration::from_secs(20);
@@ -51,6 +54,12 @@ pub struct Session {
     /// Held open for the session's life; closing it asks the process to end.
     stdin: Mutex<Option<Writer>>,
     killer: Killer,
+    /// The Windows session it runs in (none under `shade serve`).
+    windows_session: Option<u32>,
+    /// When ghost-wrds signed the user in for this session: its connection,
+    /// which keeps their Windows session connected. Dropping it disconnects
+    /// that (it stays signed in).
+    windows_connection: Mutex<Option<wrds::Held>>,
 }
 
 impl Session {
@@ -63,6 +72,20 @@ pub struct StartError {
     pub code: u32,
     pub message: String,
 }
+
+/// What the user signed in with, for signing them in to Windows when they
+/// have no session there.
+pub struct Credentials {
+    pub password: Zeroizing<String>,
+    /// The client's address, which Windows shows as the session's.
+    pub client_address: String,
+}
+
+/// The size of a Windows session ghost-wrds creates, until the client says.
+const NEW_SESSION_SIZE: (u32, u32) = (1920, 1080);
+/// How long after sign-in Windows has to give a new session its user's
+/// token.
+const TOKEN_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Where sessions start.
 pub enum LaunchMode {
@@ -96,6 +119,24 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+/// Signs the account in to Windows through ghost-wrds.
+async fn sign_in(account: &Account, credentials: &Credentials) -> anyhow::Result<(wrds::Link, u32)> {
+    let (user, domain) = crate::auth::split_name(&account.name);
+    let request = wrds::ConnectRequest {
+        user,
+        domain: domain.unwrap_or_default(),
+        password: credentials.password.clone(),
+        width: NEW_SESSION_SIZE.0,
+        height: NEW_SESSION_SIZE.1,
+        client_name: "ghost".into(),
+        client_address: credentials.client_address.clone(),
+    };
+    tracing::info!("{} has no connected Windows session here; asking TermService for one", account.name);
+    let (link, session_id) = wrds::sign_in(&request).await?;
+    tracing::info!("{} is signed in to Windows session {session_id}", account.name);
+    Ok((link, session_id))
+}
+
 fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     rand::rng().fill_bytes(&mut buf);
@@ -123,6 +164,9 @@ impl Sessions {
             tracing::info!("session {} did not end in time; killing it", s.id);
             s.killer.kill();
         }
+        for s in &all {
+            s.windows_connection.lock().unwrap().take();
+        }
     }
 
     /// The account's running session, if any.
@@ -136,8 +180,14 @@ impl Sessions {
     }
 
     /// The account's session: the running one whatever type was asked for
-    /// (gdp-spec.md §4.6), or a new one.
-    pub async fn ensure(self: &Arc<Self>, account: &Account, session_type: &str) -> Result<Arc<Session>, StartError> {
+    /// (gdp-spec.md §4.6), or a new one -- signing them in to Windows with
+    /// `credentials` first, if need be and they're given.
+    pub async fn ensure(
+        self: &Arc<Self>,
+        account: &Account,
+        session_type: &str,
+        credentials: Option<&Credentials>,
+    ) -> Result<Arc<Session>, StartError> {
         let lock = self.lock_for(&account.sid);
         let _held = lock.lock().await;
         if let Some(s) = self.find(&account.sid) {
@@ -148,12 +198,42 @@ impl Sessions {
                     s.session_type
                 );
             }
+            // Its Windows session disconnected (TermService restarted, or
+            // another client took it): reconnect it, which has no display
+            // to capture otherwise.
+            if let (Some(windows_session), Some(credentials)) = (s.windows_session, credentials) {
+                if !launch::session_active(windows_session) {
+                    let (link, reconnected) =
+                        sign_in(account, credentials).await.map_err(|e| StartError {
+                            code: SESSION_START_FAILED,
+                            message: format!("{e:#}"),
+                        })?;
+                    let held = link.hold(format!("Windows session {reconnected} for {}", account.name));
+                    if reconnected != windows_session {
+                        // Signed in somewhere else: this session's process
+                        // isn't there. Unexpected, with one session a user.
+                        return Err(StartError {
+                            code: SESSION_START_FAILED,
+                            message: format!(
+                                "Windows signed {} in to session {reconnected}, not their session {windows_session}",
+                                account.name
+                            ),
+                        });
+                    }
+                    *s.windows_connection.lock().unwrap() = Some(held);
+                }
+            }
             return Ok(s);
         }
-        self.start(account, session_type).await
+        self.start(account, session_type, credentials).await
     }
 
-    async fn start(self: &Arc<Self>, account: &Account, session_type: &str) -> Result<Arc<Session>, StartError> {
+    async fn start(
+        self: &Arc<Self>,
+        account: &Account,
+        session_type: &str,
+        credentials: Option<&Credentials>,
+    ) -> Result<Arc<Session>, StartError> {
         let fail = |message: String| StartError { code: SESSION_START_FAILED, message };
         let id = random_hex(8);
         let mut secret = Zeroizing::new([0u8; 32]);
@@ -161,19 +241,41 @@ impl Sessions {
 
         let exe = &self.config.session_exe;
         let args = &self.config.session_args;
+        let mut windows_connection = None;
         let spawned = match &self.config.mode {
-            LaunchMode::Child => launch::spawn_child(exe, args),
+            LaunchMode::Child => launch::spawn_child(exe, args).map_err(|e| fail(e.to_string()))?,
             LaunchMode::AsUser { log_dir } => {
                 let log_path = log_dir.join(format!("session-{id}.log"));
-                let log = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&log_path)
-                    .map_err(|e| fail(format!("cannot open {}: {e}", log_path.display())))?;
-                launch::spawn_as_user(exe, args, account, log)
+                let open_log = || {
+                    OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&log_path)
+                        .map_err(|e| fail(format!("cannot open {}: {e}", log_path.display())))
+                };
+                match credentials {
+                    Some(credentials) if !launch::has_active_session(account) => {
+                        let (link, windows_session) = sign_in(account, credentials).await.map_err(|e| fail(format!("{e:#}")))?;
+                        windows_connection =
+                            Some(link.hold(format!("Windows session {windows_session} for {}", account.name)));
+                        // Signed in, the session may not have the user's
+                        // token for a moment yet.
+                        let deadline = tokio::time::Instant::now() + TOKEN_TIMEOUT;
+                        loop {
+                            match launch::spawn_in_session(exe, args, account, windows_session, open_log()?) {
+                                Ok(s) => break s,
+                                Err(e) if tokio::time::Instant::now() < deadline => {
+                                    tracing::debug!("{e:#}; trying again");
+                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                }
+                                Err(e) => return Err(fail(e.to_string())),
+                            }
+                        }
+                    }
+                    _ => launch::spawn_as_user(exe, args, account, open_log()?).map_err(|e| fail(e.to_string()))?,
+                }
             }
-        }
-        .map_err(|e| fail(e.to_string()))?;
+        };
         let mut stdin = spawned.stdin;
         let mut stdout = spawned.stdout;
         let process = spawned.process;
@@ -232,6 +334,8 @@ impl Sessions {
             alive: AtomicBool::new(true),
             stdin: Mutex::new(Some(stdin)),
             killer,
+            windows_session: matches!(self.config.mode, LaunchMode::AsUser { .. }).then_some(spawned.windows_session),
+            windows_connection: Mutex::new(windows_connection),
         });
         self.by_sid.lock().unwrap().insert(account.sid.clone(), session.clone());
         tracing::info!(
@@ -264,6 +368,7 @@ impl Sessions {
             }
             let code = process.wait().await;
             s.alive.store(false, Ordering::SeqCst);
+            s.windows_connection.lock().unwrap().take();
             {
                 let mut map = this.by_sid.lock().unwrap();
                 if map.get(&s.account.sid).is_some_and(|cur| Arc::ptr_eq(cur, &s)) {

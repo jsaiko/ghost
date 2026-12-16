@@ -238,6 +238,50 @@ fn user_session(account: &Account) -> Result<(u32, HANDLE)> {
     }
 }
 
+/// Whether Windows session `id` is connected (WTSActive).
+pub fn session_active(id: u32) -> bool {
+    let mut infos: *mut WTS_SESSION_INFOW = ptr::null_mut();
+    let mut count = 0u32;
+    if unsafe { WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut infos, &mut count) } == 0 {
+        return false;
+    }
+    let sessions = unsafe { std::slice::from_raw_parts(infos, count as usize) };
+    let active = sessions.iter().any(|s| s.SessionId == id && s.State == WTSActive);
+    unsafe { WTSFreeMemory(infos.cast()) };
+    active
+}
+
+/// Whether the account has a connected interactive Windows session here.
+pub fn has_active_session(account: &Account) -> bool {
+    match user_session(account) {
+        Ok((_, token)) => {
+            unsafe { CloseHandle(token) };
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Starts `exe -S args...` in Windows session `session_id`, which must be
+/// the account's, as that account -- as spawn_as_user does, for a session
+/// ghost-wrds just signed them in to. LocalSystem only.
+pub fn spawn_in_session(exe: &Path, args: &[String], account: &Account, session_id: u32, log: File) -> Result<Spawned> {
+    let mut token: HANDLE = ptr::null_mut();
+    if unsafe { WTSQueryUserToken(session_id, &mut token) } == 0 {
+        bail!("no user token for Windows session {session_id} yet (error {})", unsafe { GetLastError() });
+    }
+    if !token_is(token, &account.sid) {
+        unsafe { CloseHandle(token) };
+        bail!("Windows session {session_id} is not {}'s", account.name);
+    }
+    let result = spawn_with_token(exe, args, token, log);
+    unsafe { CloseHandle(token) };
+    let mut spawned = result?;
+    spawned.windows_session = session_id;
+    tracing::info!("starting shade-session in Windows session {session_id} as {}", account.name);
+    Ok(spawned)
+}
+
 /// An anonymous pipe: (our end, its end). Only its end is inheritable.
 fn pipe(child_reads: bool) -> Result<(HANDLE, HANDLE)> {
     let sa = SECURITY_ATTRIBUTES {
