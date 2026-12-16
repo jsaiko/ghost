@@ -1,0 +1,43 @@
+// SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
+// SPDX-License-Identifier: GPL-3.0-only
+
+// Settings under HKLM\SOFTWARE\ghost\wrds, read when they're needed, so
+// they change without a TermService restart. Most exist to find out what
+// TermService accepts from a provider with no kernel drivers:
+//
+//   InputHandles   DWORD  what GetInputHandles answers: 0 E_NOTIMPL
+//                         (default), 1 S_OK with no handles
+//   VideoHandle    DWORD  the same, for GetVideoHandle
+//   IddHardwareId  SZ     the remote-session IDD's hardware ID; empty (the
+//                         default) means the provider offers no
+//                         IWRdsWddmIddProps
+//   ProtocolType   DWORD  what the session reports as its protocol
+//                         (WTSClientProtocolType): default 2, RDP
+//   SettingsGroups DWORD  the settings groups OnConnected offers first
+
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace wrds::config {
+
+unsigned long input_handles();
+unsigned long video_handle();
+std::wstring idd_hardware_id();
+unsigned short protocol_type();
+// LicenseCertType DWORD: the server certificate licensing asks for
+// (license.cpp): 1 proprietary (default, which every server has), 2 X.509.
+unsigned long license_cert_type();
+// SettingsGroups DWORD: the settings groups (connection.hpp's SettingsGroup
+// bits) OnConnected offers first; absent (the default), whichever
+// TermService last took.
+bool settings_groups(unsigned& groups);
+
+// Who may connect through `winstation`: its own Security value, or the
+// WinStations DefaultSecurity RDP and Horizon use, as a self-relative
+// security descriptor. TermService insists on one with each connection.
+std::vector<uint8_t> winstation_security(const std::wstring& winstation);
+
+}  // namespace wrds::config

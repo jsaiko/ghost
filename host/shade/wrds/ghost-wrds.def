@@ -1,0 +1,4 @@
+LIBRARY ghost-wrds
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE

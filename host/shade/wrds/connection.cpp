@@ -1,0 +1,562 @@
+// SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
+// SPDX-License-Identifier: GPL-3.0-only
+
+#include "connection.hpp"
+
+#include <wtsdefs.h>
+
+#include <atomic>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <new>
+
+#include "config.hpp"
+#include "license.hpp"
+#include "wrds_log.hpp"
+
+namespace wrds {
+
+namespace {
+
+std::atomic<unsigned> g_next_id{1};
+
+void copy(wchar_t* dst, size_t dst_len, const std::wstring& src)
+{
+    wcsncpy_s(dst, dst_len, src.c_str(), _TRUNCATE);
+}
+
+template <size_t N>
+void copy(wchar_t (&dst)[N], const std::wstring& src)
+{
+    copy(dst, N, src);
+}
+
+const wchar_t* property_name(const GUID& g)
+{
+    if (g == WTS_QUERY_ALLOWED_INITIAL_APP) return L"WTS_QUERY_ALLOWED_INITIAL_APP";
+    if (g == WTS_QUERY_LOGON_SCREEN_SIZE) return L"WTS_QUERY_LOGON_SCREEN_SIZE";
+    if (g == WTS_QUERY_AUDIOENUM_DLL) return L"WTS_QUERY_AUDIOENUM_DLL";
+    if (g == WTS_QUERY_MF_FORMAT_SUPPORT) return L"WTS_QUERY_MF_FORMAT_SUPPORT";
+    if (g == PROPERTY_DYNAMIC_TIME_ZONE_INFORMATION) return L"PROPERTY_DYNAMIC_TIME_ZONE_INFORMATION";
+    if (g == PROPERTY_TYPE_GET_FAST_RECONNECT) return L"PROPERTY_TYPE_GET_FAST_RECONNECT";
+    if (g == PROPERTY_TYPE_GET_FAST_RECONNECT_USER_SID) return L"PROPERTY_TYPE_GET_FAST_RECONNECT_USER_SID";
+    if (g == PROPERTY_TYPE_ENABLE_UNIVERSAL_APPS_FOR_CUSTOM_SHELL)
+        return L"PROPERTY_TYPE_ENABLE_UNIVERSAL_APPS_FOR_CUSTOM_SHELL";
+    if (g == CONNECTION_PROPERTY_IDLE_TIME_WARNING) return L"CONNECTION_PROPERTY_IDLE_TIME_WARNING";
+    if (g == CONNECTION_PROPERTY_CURSOR_BLINK_DISABLED) return L"CONNECTION_PROPERTY_CURSOR_BLINK_DISABLED";
+    return L"unknown";
+}
+
+}  // namespace
+
+std::wstring guid_text(const GUID& g)
+{
+    wchar_t buf[64];
+    StringFromGUID2(g, buf, 64);
+    return buf;
+}
+
+void ClientRequest::wipe()
+{
+    if (!password.empty()) {
+        SecureZeroMemory(password.data(), password.size() * sizeof(wchar_t));
+    }
+    password.clear();
+}
+
+ClientRequest ClientRequest::copy() const
+{
+    ClientRequest c;
+    c.user = user;
+    c.domain = domain;
+    c.password = password;
+    c.width = width;
+    c.height = height;
+    c.client_name = client_name;
+    c.client_address = client_address;
+    return c;
+}
+
+Connection::Connection(std::shared_ptr<PipeLink> link, ClientRequest request)
+    : link_(std::move(link)),
+      request_(std::move(request)),
+      id_(g_next_id++),
+      closed_(CreateEventW(nullptr, TRUE, FALSE, nullptr))
+{
+    trace(L"connection for %s\\%s, %ux%u, from %s (%s)", request_.domain.c_str(), request_.user.c_str(),
+          request_.width, request_.height, request_.client_name.c_str(), request_.client_address.c_str());
+}
+
+Connection::~Connection()
+{
+    WRDS_LOG(L"connection %u: released", id_);
+    if (idd_driver_) {
+        CloseHandle(idd_driver_);
+    }
+    CloseHandle(closed_);
+}
+
+void Connection::trace(const wchar_t* fmt, ...)
+{
+    wchar_t msg[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnwprintf_s(msg, _TRUNCATE, fmt, ap);
+    va_end(ap);
+    WRDS_LOG(L"connection %u: %s", id_, msg);
+    link_->trace(msg);
+}
+
+// The fields WRDS_CONNECTION_SETTINGS_1 and WTS_CLIENT_DATA share, those
+// of the groups in `groups` (SettingsGroup).
+template <class T>
+void Connection::fill_common(T& s, unsigned groups) const
+{
+    if (groups & kGroupCredentials) {
+        // Sign in with the credentials shade.exe already checked: no prompt.
+        s.fInheritAutoLogon = TRUE;
+        s.fPromptForPassword = FALSE;
+        s.fUsingSavedCreds = FALSE;
+        s.fPasswordIsScPin = FALSE;
+        copy(s.UserName, request_.user);
+        copy(s.Domain, request_.domain);
+        copy(s.Password, request_.password);
+    }
+
+    if (groups & kGroupShell) {
+        // The user's own shell; no title bar or initial program.
+        s.fInheritInitialProgram = TRUE;
+        s.WorkDirectory[0] = 0;
+        s.InitialProgram[0] = 0;
+        s.fMaximizeShell = FALSE;
+        s.fHideTitleBar = FALSE;
+    }
+
+    if (groups & kGroupDisplay) {
+        s.fInheritColorDepth = TRUE;
+        s.ColorDepth = 32;
+        s.HRes = static_cast<USHORT>(request_.width ? request_.width : 1920);
+        s.VRes = static_cast<USHORT>(request_.height ? request_.height : 1080);
+    }
+
+    if (groups & kGroupInput) {
+        s.fMouse = TRUE;
+        s.fEnableWindowsKey = TRUE;
+        s.fDoubleClickDetect = FALSE;
+        // The provider signs the user in itself; nothing needs the secure
+        // attention sequence.
+        s.fDisableCtrlAltDel = TRUE;
+        s.KeyboardLayout = 0x00000409;
+        s.ActiveInputLocale = 0x04090409;
+        s.KeyboardType = 4;  // IBM enhanced (101/102-key)
+        s.KeyboardSubType = 0;
+        s.KeyboardFunctionKey = 12;
+    }
+
+    if (groups & kGroupRedirection) {
+        // No RDP device redirection: GDP carries what it supports itself.
+        s.fDisableCpm = TRUE;
+        s.fDisableCdm = TRUE;
+        s.fDisableCcm = TRUE;
+        s.fDisableLPT = TRUE;
+        s.fDisableClip = TRUE;
+        s.fDisablePNP = TRUE;
+        s.fNoAudioPlayback = TRUE;
+        s.fRemoteConsoleAudio = FALSE;
+    }
+
+    if (groups & kGroupProtocol) {
+        // The GDP connection is TLS 1.3 (QUIC), which RCM can't see; it
+        // only needs to know the link meets its policy's level.
+        s.EncryptionLevel = 3;
+        s.ProtocolType = config::protocol_type();
+        copy(s.ProtocolName, L"GDP");
+    }
+
+    if (groups & kGroupClient) {
+        copy(s.ClientName, request_.client_name);
+        copy(s.ClientAddress, request_.client_address);
+        // AF_INET6 or AF_INET, without winsock's headers.
+        s.ClientAddressFamily = request_.client_address.find(L':') != std::wstring::npos ? 23 : 2;
+    }
+
+    if (groups & kGroupTimeZone) {
+        TIME_ZONE_INFORMATION tz{};
+        GetTimeZoneInformation(&tz);
+        static_assert(sizeof(s.ClientTimeZone) == sizeof(tz), "time zone layouts differ");
+        std::memcpy(&s.ClientTimeZone, &tz, sizeof tz);
+    }
+}
+
+void Connection::fill_settings(WRDS_CONNECTION_SETTINGS& settings, unsigned groups,
+                               const std::vector<uint8_t>& security) const
+{
+    std::memset(&settings, 0, sizeof settings);
+    settings.WRdsConnectionSettingLevel = WRDS_CONNECTION_SETTING_LEVEL_1;
+    WRDS_CONNECTION_SETTINGS_1& s = settings.WRdsConnectionSetting.WRdsConnectionSettings1;
+    fill_common(s, groups);
+    if (groups & kGroupSessionLimits) {
+        s.fResetBroken = FALSE;  // a dropped connection leaves the session disconnected, to come back to
+        s.fDisableEncryption = TRUE;
+        s.fDisableAutoReconnect = TRUE;
+    }
+    if (groups & kGroupListener) {
+        s.WRdsListenerSettings.WRdsListenerSettingLevel = WRDS_LISTENER_SETTING_LEVEL_1;
+        WRDS_LISTENER_SETTINGS_1& l = s.WRdsListenerSettings.WRdsListenerSetting.WRdsListenerSettings1;
+        l.MaxProtocolListenerConnectionCount = ULONG_MAX;
+        // Who may connect through the WinStation, as RDP-Tcp's has it.
+        l.SecurityDescriptorSize = static_cast<ULONG>(security.size());
+        l.pSecurityDescriptor = security.empty() ? nullptr : const_cast<BYTE*>(security.data());
+    }
+}
+
+HRESULT Connection::QueryInterface(REFIID riid, void** out)
+{
+    if (!out) {
+        return E_POINTER;
+    }
+    *out = nullptr;
+    if (riid == __uuidof(IUnknown) || riid == __uuidof(IWRdsProtocolConnection)) {
+        *out = static_cast<IWRdsProtocolConnection*>(this);
+    } else if (riid == __uuidof(IWRdsProtocolLogonErrorRedirector)) {
+        *out = static_cast<IWRdsProtocolLogonErrorRedirector*>(this);
+    } else if (riid == __uuidof(IWRdsWddmIddProps)) {
+        if (config::idd_hardware_id().empty()) {
+            trace(L"QueryInterface(IWRdsWddmIddProps): not offered (no IddHardwareId set)");
+            return E_NOINTERFACE;
+        }
+        trace(L"QueryInterface(IWRdsWddmIddProps): offered");
+        *out = static_cast<IWRdsWddmIddProps*>(this);
+    } else {
+        trace(L"QueryInterface(%s): no", guid_text(riid).c_str());
+        return E_NOINTERFACE;
+    }
+    AddRef();
+    return S_OK;
+}
+
+// --- IWRdsProtocolConnection, in the order TermService calls it ---
+
+HRESULT Connection::GetLogonErrorRedirector(IWRdsProtocolLogonErrorRedirector** out)
+{
+    trace(L"GetLogonErrorRedirector");
+    if (!out) {
+        return E_POINTER;
+    }
+    AddRef();
+    *out = static_cast<IWRdsProtocolLogonErrorRedirector*>(this);
+    return S_OK;
+}
+
+HRESULT Connection::AcceptConnection()
+{
+    // Nothing to do: the provider called OnReady as soon as TermService
+    // took the connection (protocol_manager.cpp).
+    trace(L"AcceptConnection");
+    return S_OK;
+}
+
+HRESULT Connection::GetClientData(WRDS_CLIENT_DATA* data)
+{
+    trace(L"GetClientData");
+    if (!data) {
+        return E_POINTER;
+    }
+    std::memset(data, 0, sizeof *data);
+    fill_common(*data, kGroupAll);
+    return S_OK;
+}
+
+HRESULT Connection::GetClientMonitorData(UINT* num_monitors, UINT* primary)
+{
+    trace(L"GetClientMonitorData");
+    if (!num_monitors || !primary) {
+        return E_POINTER;
+    }
+    *num_monitors = 1;
+    *primary = 0;
+    return S_OK;
+}
+
+HRESULT Connection::GetUserCredentials(WRDS_USER_CREDENTIAL* creds)
+{
+    trace(L"GetUserCredentials");
+    if (!creds) {
+        return E_POINTER;
+    }
+    std::memset(creds, 0, sizeof *creds);
+    copy(creds->UserName, request_.user);
+    copy(creds->Domain, request_.domain);
+    copy(creds->Password, request_.password);
+    return S_OK;
+}
+
+HRESULT Connection::GetLicenseConnection(IWRdsProtocolLicenseConnection** out)
+{
+    trace(L"GetLicenseConnection");
+    if (!out) {
+        return E_POINTER;
+    }
+    // It may outlive this object, so it reports through the pipe directly.
+    std::shared_ptr<PipeLink> link = link_;
+    unsigned id = id_;
+    auto report = [link, id](const std::wstring& text) {
+        WRDS_LOG(L"connection %u: %s", id, text.c_str());
+        link->trace(text);
+    };
+    *out = new (std::nothrow) LicenseConnection(report, request_.user, request_.client_name);
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
+
+HRESULT Connection::AuthenticateClientToSession(WRDS_SESSION_ID* session)
+{
+    (void)session;
+    trace(L"AuthenticateClientToSession: not implemented (RCM arbitrates)");
+    return E_NOTIMPL;
+}
+
+HRESULT Connection::NotifySessionId(WRDS_SESSION_ID* session, HANDLE_PTR session_handle)
+{
+    (void)session_handle;
+    if (!session) {
+        return E_POINTER;
+    }
+    trace(L"NotifySessionId: session %lu", session->SessionId);
+    FrameWriter f(kSessionId);
+    f.u32(session->SessionId);
+    link_->send(f);
+    return S_OK;
+}
+
+HRESULT Connection::GetInputHandles(HANDLE_PTR* keyboard, HANDLE_PTR* mouse, HANDLE_PTR* beep)
+{
+    if (!keyboard || !mouse || !beep) {
+        return E_POINTER;
+    }
+    *keyboard = *mouse = *beep = 0;
+    if (config::input_handles() == 1) {
+        trace(L"GetInputHandles: S_OK, no handles");
+        return S_OK;
+    }
+    trace(L"GetInputHandles: not implemented");
+    return E_NOTIMPL;
+}
+
+HRESULT Connection::GetVideoHandle(HANDLE_PTR* video)
+{
+    if (!video) {
+        return E_POINTER;
+    }
+    *video = 0;
+    if (config::video_handle() == 1) {
+        trace(L"GetVideoHandle: S_OK, no handle");
+        return S_OK;
+    }
+    trace(L"GetVideoHandle: not implemented");
+    return E_NOTIMPL;
+}
+
+HRESULT Connection::ConnectNotify(ULONG session_id)
+{
+    trace(L"ConnectNotify: session %lu", session_id);
+    return S_OK;
+}
+
+HRESULT Connection::IsUserAllowedToLogon(ULONG session_id, HANDLE_PTR token, WCHAR* domain, WCHAR* user)
+{
+    (void)token;
+    trace(L"IsUserAllowedToLogon: session %lu, %s\\%s", session_id, domain ? domain : L"", user ? user : L"");
+    return S_OK;
+}
+
+HRESULT Connection::SessionArbitrationEnumeration(HANDLE_PTR token, BOOL single_session, ULONG* session_ids,
+                                                  ULONG* count)
+{
+    (void)token;
+    (void)session_ids;
+    trace(L"SessionArbitrationEnumeration: single session per user %d, %lu slots; default arbitration",
+          single_session, count ? *count : 0);
+    return E_NOTIMPL;
+}
+
+HRESULT Connection::LogonNotify(HANDLE_PTR token, WCHAR* user, WCHAR* domain, WRDS_SESSION_ID* session,
+                                PWRDS_CONNECTION_SETTINGS settings)
+{
+    (void)token;
+    (void)settings;
+    // TermService is done with the password.
+    request_.wipe();
+    ULONG id = session ? session->SessionId : ULONG(-1);
+    trace(L"LogonNotify: %s\\%s in session %lu", domain ? domain : L"", user ? user : L"", id);
+    FrameWriter f(kLoggedOn);
+    f.u32(id).str(user ? user : L"").str(domain ? domain : L"");
+    link_->send(f);
+    return S_OK;
+}
+
+HRESULT Connection::PreDisconnect(ULONG reason)
+{
+    trace(L"PreDisconnect: reason %lu", reason);
+    return S_OK;
+}
+
+HRESULT Connection::DisconnectNotify()
+{
+    trace(L"DisconnectNotify");
+    FrameWriter f(kDisconnected);
+    link_->send(f);
+    return S_OK;
+}
+
+HRESULT Connection::Close()
+{
+    trace(L"Close");
+    request_.wipe();
+    FrameWriter f(kClosed);
+    link_->send(f);
+    SetEvent(closed_);
+    return S_OK;
+}
+
+// --- IWRdsProtocolConnection, any time ---
+
+HRESULT Connection::GetProtocolStatus(WRDS_PROTOCOL_STATUS* status)
+{
+    if (!status) {
+        return E_POINTER;
+    }
+    std::memset(status, 0, sizeof *status);
+    return S_OK;
+}
+
+HRESULT Connection::GetLastInputTime(ULONG64* time)
+{
+    (void)time;
+    return E_NOTIMPL;
+}
+
+HRESULT Connection::SetErrorInfo(ULONG error)
+{
+    wchar_t text[600];
+    trace(L"SetErrorInfo: %s", hr_text(static_cast<long>(error), text, 600));
+    return S_OK;
+}
+
+HRESULT Connection::CreateVirtualChannel(CHAR* endpoint, BOOL is_static, ULONG priority, ULONG_PTR* channel)
+{
+    trace(L"CreateVirtualChannel(%S, static %d, priority %lu): not implemented", endpoint ? endpoint : "", is_static,
+          priority);
+    if (channel) {
+        *channel = 0;
+    }
+    return E_NOTIMPL;
+}
+
+HRESULT Connection::QueryProperty(GUID query, ULONG num_in, ULONG num_out, PWRDS_PROPERTY_VALUE in,
+                                  PWRDS_PROPERTY_VALUE out)
+{
+    (void)in;
+    (void)out;
+    trace(L"QueryProperty(%s %s, %lu in, %lu out): not implemented", property_name(query), guid_text(query).c_str(),
+          num_in, num_out);
+    return E_NOTIMPL;
+}
+
+HRESULT Connection::GetShadowConnection(IWRdsProtocolShadowConnection** out)
+{
+    trace(L"GetShadowConnection: not implemented");
+    if (out) {
+        *out = nullptr;
+    }
+    return E_NOTIMPL;
+}
+
+HRESULT Connection::NotifyCommandProcessCreated(ULONG session_id)
+{
+    trace(L"NotifyCommandProcessCreated: session %lu", session_id);
+    return S_OK;
+}
+
+// --- IWRdsWddmIddProps ---
+
+HRESULT Connection::GetHardwareId(WCHAR* id, DWORD count)
+{
+    std::wstring hw = config::idd_hardware_id();
+    trace(L"GetHardwareId: %s", hw.c_str());
+    if (!id || count == 0) {
+        return E_POINTER;
+    }
+    if (hw.empty() || hw.size() >= count) {
+        return E_FAIL;
+    }
+    copy(id, count, hw);
+    return S_OK;
+}
+
+HRESULT Connection::OnDriverLoad(ULONG session_id, HANDLE_PTR driver)
+{
+    trace(L"OnDriverLoad: session %lu, handle %p", session_id, reinterpret_cast<void*>(driver));
+    // Ours now (wtsprotocol.idl); kept until there is something to say to
+    // the driver.
+    if (idd_driver_) {
+        CloseHandle(idd_driver_);
+    }
+    idd_driver_ = reinterpret_cast<HANDLE>(driver);
+    return S_OK;
+}
+
+HRESULT Connection::OnDriverUnload(ULONG session_id)
+{
+    trace(L"OnDriverUnload: session %lu", session_id);
+    return S_OK;
+}
+
+HRESULT Connection::EnableWddmIdd(BOOL enabled)
+{
+    trace(L"EnableWddmIdd: %d", enabled);
+    return S_OK;
+}
+
+// --- IWRdsProtocolLogonErrorRedirector: logged, and left to LogonUI ---
+
+HRESULT Connection::OnBeginPainting()
+{
+    trace(L"LogonUI: begin painting");
+    return S_OK;
+}
+
+HRESULT Connection::RedirectStatus(LPCWSTR message, WRDS_LOGON_ERROR_REDIRECTOR_RESPONSE* response)
+{
+    trace(L"LogonUI status: %s", message ? message : L"");
+    if (response) {
+        *response = WRDS_LOGON_ERR_NOT_HANDLED;
+    }
+    return S_OK;
+}
+
+HRESULT Connection::RedirectMessage(LPCWSTR caption, LPCWSTR message, UINT type,
+                                    WRDS_LOGON_ERROR_REDIRECTOR_RESPONSE* response)
+{
+    trace(L"LogonUI message (type %u): %s: %s", type, caption ? caption : L"", message ? message : L"");
+    if (response) {
+        *response = WRDS_LOGON_ERR_NOT_HANDLED;
+    }
+    return S_OK;
+}
+
+HRESULT Connection::RedirectLogonError(LONG status, LONG substatus, LPCWSTR caption, LPCWSTR message, UINT type,
+                                       WRDS_LOGON_ERROR_REDIRECTOR_RESPONSE* response)
+{
+    trace(L"LogonUI error 0x%08lx/0x%08lx (type %u): %s: %s", static_cast<unsigned long>(status),
+          static_cast<unsigned long>(substatus), type, caption ? caption : L"", message ? message : L"");
+    FrameWriter f(kFailed);
+    f.u32(static_cast<uint32_t>(status)).str(message ? message : L"logon failed");
+    link_->send(f);
+    if (response) {
+        *response = WRDS_LOGON_ERR_NOT_HANDLED;
+    }
+    return S_OK;
+}
+
+}  // namespace wrds

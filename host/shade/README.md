@@ -10,9 +10,9 @@ independent of the Linux host (`ghostd`, `wraith`) and shares only
 
 | Part | Language | Status | What it does |
 |---|---|---|---|
-| `shade.exe` | Rust | working, one user | The service: lobby, sign-in, session tokens, starting `shade-session`. |
+| `shade.exe` | Rust | working | The service: lobby, sign-in, session tokens, starting `shade-session`. |
 | `shade-session.exe` | C++ | working | The session agent: captures, encodes and streams one session's desktop, injects input. |
-| `ghost-wrds.dll` | C++ | planned | RDS protocol provider: lets TermService create and sign in sessions for GDP connections. |
+| `ghost-wrds.dll` | C++ | experimental | RDS protocol provider: lets TermService create and sign in sessions for GDP connections. |
 | `ghost-idd` | C++ | planned | Indirect display driver in remote-session mode: each session's display, and frames on the GPU. |
 | `shade-probe.exe` | C++ | dev tool | A headless GDP client, for testing where spectre can't run. |
 
@@ -39,9 +39,61 @@ spectre ────session (gdp/1, UDP 47100+)───────────
 - Closing it ends its sessions: each is told through its stdin and gets
   5 s to close its viewer.
 
-Until `ghost-wrds` exists, sessions start in `shade.exe`'s own Windows
-session, as its user, so it serves only that user; anyone else is
-refused with `SESSION_START_FAILED` after signing in.
+Under `shade serve`, sessions start in `shade.exe`'s own Windows session,
+as its user, so it serves only that user; anyone else is refused with
+`SESSION_START_FAILED` after signing in.
+
+### The service
+
+`shade install` (elevated) copies `shade.exe`, `shade-session.exe` and
+their DLLs to `%ProgramFiles%\ghost\shade`, registers the `ghost-shade`
+service there (LocalSystem, automatic start, restarted on failure), opens
+the firewall for the lobby and session ports, and starts it. It takes the
+same options as `serve`; run it again to update. `shade uninstall`
+removes it all but the state in `%ProgramData%\ghost\shade` (the host
+certificate, `shade.log`, and each session's log under `logs`).
+
+As the service, shade serves every account that has a connected Windows
+session here (console, RDP or Horizon): it starts `shade-session` in that
+session, as the user. Someone with no connected session is refused until
+`ghost-wrds` can create one.
+
+## ghost-wrds
+
+An RDS protocol provider, as Horizon's `vmwrdspp.dll` is: TermService
+loads it for a WinStation of its own, `GDP-Tcp`, and treats each
+connection it reports as a client to sign in. shade.exe opens one over
+the provider's control pipe (`\\.\pipe\ghost-wrds`, SYSTEM and
+Administrators only; the format is in `wrds/pipe_link.hpp`) with the
+credentials it has checked, and TermService creates a session and signs
+the user in, or reconnects their disconnected one, with no RDP client or
+console. Closing the pipe disconnects the session; it stays signed in.
+
+```
+shade wrds install            (elevated; then restart TermService)
+shade wrds test DOMAIN\user   (elevated; asks for the password)
+shade wrds uninstall
+```
+
+Restarting TermService disconnects every RDP and Horizon session on the
+host and stops the services that depend on it; `shade wrds install`
+prints the commands. The provider logs every call TermService makes to
+`%ProgramData%\ghost\wrds\wrds.log`, and `shade wrds test` shows them too.
+
+Experimental. On Windows Server 2022 it signs a user in to a new
+session, and reconnects them to their disconnected one, with no RDP or
+kernel drivers, given these switches under `HKLM\SOFTWARE\ghost\wrds`,
+read on every call (`wrds/config.hpp`): `InputHandles` = 1 and
+`VideoHandle` = 1 (success with no handles; 0 is `E_NOTIMPL`, which
+TermService won't create a session with), and `IddHardwareId` (the
+remote-session IDD; TermService won't take a connection without one).
+For now that's Microsoft's, `RdpIdd_IndirectDisplay`; ghost's own will
+be `ghost-idd`. `SettingsGroups` overrides which connection settings it
+offers, for experiments. What TermService turned out to need, which its
+SDK doesn't say, is in the comments: `OnReady` before `AcceptConnection`,
+licensing through `RequestClientLicense` (`wrds/license.hpp`), and no
+credentials in `OnConnected` (`wrds/protocol_manager.cpp`).
+`tests/wrds_test.cpp` runs it against a stand-in for TermService.
 
 `shade session-test` starts a session for the account it runs as, as
 the lobby does after a sign-in, and prints `-p PORT -P CERT -t TOKEN`
@@ -82,8 +134,8 @@ cmake -S . -B build-shade -G Ninja ^
   -DVCPKG_MANIFEST_DIR=%CD%\packaging\windows\shade ^
   -DVCPKG_TARGET_TRIPLET=x64-windows ^
   -DGHOST_BUILD_SHADE=ON -DGHOST_BUILD_CLIENT=OFF -DGHOST_BUILD_LAUNCHER=OFF
-cmake --build build-shade --target shade-session shade-probe shade_token_test
-ctest --test-dir build-shade -R shade
+cmake --build build-shade --target shade-session shade-probe ghost-wrds shade_token_test wrds_test
+ctest --test-dir build-shade -R "shade|wrds"
 
 cd host\shade\service
 cargo test

@@ -21,6 +21,21 @@ pub struct HostCert {
     pub sha256: String,
 }
 
+/// The fingerprint of the certificate in `dir`, once something has written
+/// it there; waits up to `timeout` (the installer, for the service's).
+pub fn fingerprint_when_ready(dir: &Path, timeout: std::time::Duration) -> Option<String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Ok(cert) = CertificateDer::from_pem_file(dir.join("host-cert.pem")) {
+            return Some(Sha256::digest(cert.as_ref()).iter().map(|b| format!("{b:02x}")).collect());
+        }
+        if std::time::Instant::now() > deadline {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
 pub fn load_or_create(dir: &Path, host_name: &str) -> Result<HostCert> {
     let cert_path = dir.join("host-cert.pem");
     let key_path = dir.join("host-key.pem");

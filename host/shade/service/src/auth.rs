@@ -37,7 +37,7 @@ fn wide(s: &str) -> Vec<u16> {
 /// own sign-in screen does (local accounts, then the machine's domain,
 /// then trusted ones): on a domain-joined host it is usually a domain
 /// account.
-fn split_name(name: &str) -> (String, Option<String>) {
+pub fn split_name(name: &str) -> (String, Option<String>) {
     if let Some((domain, user)) = name.split_once('\\') {
         (user.to_string(), Some(domain.to_string()))
     } else if name.contains('@') {
