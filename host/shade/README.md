@@ -13,7 +13,7 @@ independent of the Linux host (`ghostd`, `wraith`) and shares only
 | `shade.exe` | Rust | working | The service: lobby, sign-in, session tokens, starting `shade-session`. |
 | `shade-session.exe` | C++ | working | The session agent: captures, encodes and streams one session's desktop, injects input. |
 | `ghost-wrds.dll` | C++ | experimental | RDS protocol provider: lets TermService create and sign in sessions for GDP connections. |
-| `ghost-idd` | C++ | planned | Indirect display driver in remote-session mode: each session's display, and frames on the GPU. |
+| `ghost-idd` | C++ | experimental | Indirect display driver in remote-session mode: each session's display, and frames on the GPU. |
 | `shade-probe.exe` | C++ | dev tool | A headless GDP client, for testing where spectre can't run. |
 
 ```
@@ -89,14 +89,40 @@ kernel drivers, given these switches under `HKLM\SOFTWARE\ghost\wrds`,
 read on every call (`wrds/config.hpp`): `InputHandles` = 1 and
 `VideoHandle` = 1 (success with no handles; 0 is `E_NOTIMPL`, which
 TermService won't create a session with), and `IddHardwareId` (the
-remote-session IDD; TermService won't take a connection without one).
-For now that's Microsoft's, `RdpIdd_IndirectDisplay`; ghost's own will
-be `ghost-idd`. `SettingsGroups` overrides which connection settings it
+remote-session IDD; TermService won't take a connection without one):
+`ghost_remoteidd`, ghost-idd's (below), or Microsoft's
+`RdpIdd_IndirectDisplay`, which gives a session no display output that
+Desktop Duplication can capture. `SettingsGroups` overrides which connection settings it
 offers, for experiments. What TermService turned out to need, which its
 SDK doesn't say, is in the comments: `OnReady` before `AcceptConnection`,
 licensing through `RequestClientLicense` (`wrds/license.hpp`), and no
 credentials in `OnConnected` (`wrds/protocol_manager.cpp`).
 `tests/wrds_test.cpp` runs it against a stand-in for TermService.
+
+## ghost-idd
+
+The display of the sessions ghost-wrds creates: a UMDF indirect display
+driver (IddCx 1.4) in remote-session mode (`idd/driver.cpp`). TermService
+creates its device for each session, `SWD\RemoteDisplayEnum\ghost_remoteidd&SessionId_N`,
+and it gives the session one monitor at 1920x1080 and takes the frames
+Windows composes for it. The session then has a display output like a
+console's, which shade-session captures with Desktop Duplication, on the
+GPU (or WARP, with none). It logs to `%ProgramData%\ghost\idd\idd.log`
+(writable by LocalService, which its host process runs as).
+
+Building it needs the WDK, which CMake fetches into the build directory
+as Microsoft's NuGet package. For testing, `tools/idd-package.ps1` signs
+the package with a self-signed certificate and installs it; Windows takes
+a user-mode driver from a trusted publisher with no test-signing mode, so
+`-TrustCertificate` makes this machine trust that certificate. Then:
+
+```
+tools\idd-package.ps1 -Build build-shade -Version 0.1.0.1 -TrustCertificate -Install   (elevated)
+reg add HKLM\SOFTWARE\ghost\wrds /v IddHardwareId /d ghost_remoteidd /f
+```
+
+Not yet: the session's size from the client (always 1920x1080), and
+encoding from the swap chain here instead of capturing it again.
 
 `shade session-test` starts a session for the account it runs as, as
 the lobby does after a sign-in, and prints `-p PORT -P CERT -t TOKEN`

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
+﻿# SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 # SPDX-License-Identifier: GPL-3.0-only
 
 # shade, the Windows host (README.md). Built only on Windows, with
@@ -112,3 +112,44 @@ target_compile_options(wrds_test PRIVATE /W4 /permissive- /utf-8
 set_property(TARGET wrds_test PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 target_link_libraries(wrds_test PRIVATE ole32 advapi32 bcrypt crypt32)
 add_test(NAME wrds_test COMMAND wrds_test)
+
+# ghost-idd.dll, the display of GDP sessions (idd/driver.cpp, ghost-idd.inf):
+# a UMDF indirect display driver. It needs the WDK, which CMake fetches
+# into the build directory as Microsoft's NuGet package, pinned; or name an
+# unpacked one (its c directory) with GHOST_WDK_DIR.
+set(GHOST_WDK_VERSION 10.0.26100.6584)
+set(GHOST_WDK_SHA256 c393d03dfb640b5c92f546b32f6770ef68cd3aaf691956e7d66d8e2c28a1b55e)
+set(GHOST_WDK_DIR "${CMAKE_BINARY_DIR}/packages/wdk.x64/c" CACHE PATH "The WDK: an unpacked Microsoft.Windows.WDK.x64 package's c directory")
+if(NOT EXISTS "${GHOST_WDK_DIR}/Include/wdf")
+  set(_wdk_pkg "${CMAKE_BINARY_DIR}/packages/wdk.x64.${GHOST_WDK_VERSION}.zip")
+  message(STATUS "Fetching the WDK ${GHOST_WDK_VERSION} (NuGet, about 100 MB)")
+  file(DOWNLOAD
+    "https://api.nuget.org/v3-flatcontainer/microsoft.windows.wdk.x64/${GHOST_WDK_VERSION}/microsoft.windows.wdk.x64.${GHOST_WDK_VERSION}.nupkg"
+    "${_wdk_pkg}" EXPECTED_HASH SHA256=${GHOST_WDK_SHA256} SHOW_PROGRESS)
+  file(ARCHIVE_EXTRACT INPUT "${_wdk_pkg}" DESTINATION "${CMAKE_BINARY_DIR}/packages/wdk.x64")
+endif()
+set(_wdk_kit "10.0.26100.0")
+add_library(ghost-idd SHARED idd/driver.cpp)
+target_include_directories(ghost-idd PRIVATE
+  "${GHOST_WDK_DIR}/Include/wdf/umdf/2.25"
+  "${GHOST_WDK_DIR}/Include/${_wdk_kit}/um/iddcx/1.4"
+)
+# IddCx 1.4, the first with remote session drivers (Windows 10 1903 and
+# later), on UMDF 2.25, the oldest whose headers today's IddCx headers build
+# with (Windows 10 1809 and later).
+target_compile_definitions(ghost-idd PRIVATE
+  UNICODE _UNICODE _WIN32_WINNT=0x0A00
+  UMDF_VERSION_MAJOR=2 UMDF_VERSION_MINOR=25
+  IDDCX_VERSION_MAJOR=1 IDDCX_VERSION_MINOR=4 IDDCX_MINIMUM_VERSION_REQUIRED=4
+)
+# C4471, C4324: in the WDF headers.
+target_compile_options(ghost-idd PRIVATE /W4 /permissive- /utf-8 /wd4471 /wd4324)
+set_property(TARGET ghost-idd PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+target_link_libraries(ghost-idd PRIVATE
+  "${GHOST_WDK_DIR}/Lib/wdf/umdf/x64/2.25/WdfDriverStubUm.lib"
+  "${GHOST_WDK_DIR}/Lib/${_wdk_kit}/um/x64/iddcx/1.4/iddcxstub.lib"
+  d3d11 dxgi avrt ole32 ntdll
+)
+# The driver package beside it: the INF, for shade to sign and install.
+add_custom_command(TARGET ghost-idd POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/idd/ghost-idd.inf" "$<TARGET_FILE_DIR:ghost-idd>/ghost-idd.inf")
