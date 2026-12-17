@@ -18,6 +18,7 @@
 #include "gdp/version.hpp"
 #include "session.pb.h"
 #include "session/audio/audio_pipeline.hpp"
+#include "session/audio/microphone.hpp"
 #include "session/clipboard/win_clipboard.hpp"
 #include "session/input/input_injector.hpp"
 #include "session/service_channel.hpp"
@@ -53,6 +54,19 @@ std::atomic<uint64_t> g_end_code{(uint64_t)gdp::ErrorCode::kSessionEnded};
 HANDLE g_viewer_closed = nullptr;
 // How long Windows may be kept waiting for that while it ends the session.
 constexpr DWORD kViewerCloseMs = 5000;
+
+// AudioCapture DWORD under ghost-wrds's key: whether sessions get a
+// microphone, as ghost-audio.dll reads it (audio/devices.cpp). 1, the
+// default, or 0.
+bool audio_capture_enabled() {
+	DWORD v = 1;
+	DWORD size = sizeof v;
+	if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ghost\\wrds", L"AudioCapture", RRF_RT_REG_DWORD, nullptr, &v,
+			&size) != ERROR_SUCCESS) {
+		return true;
+	}
+	return v != 0;
+}
 
 BOOL WINAPI on_console_ctrl(DWORD) {
 	g_stop = true;
@@ -277,6 +291,18 @@ int main(int argc, char **argv) {
 			SHADE_LOG_INFO("no audio: %s", error.c_str());
 		}
 	}
+	// And its microphone (§10.1), "Remote Microphone (Ghost)", the same
+	// DLL's -- unless AudioCapture under ghost-wrds's key is 0, which takes
+	// the device away and so the offer.
+	shade::Microphone microphone;
+	if (managed && audio_capture_enabled()) {
+		if (microphone.open(&error)) {
+			sc.microphone = microphone.format();
+			sc.capabilities.push_back(gdp::kCapabilityMicrophone);
+		} else {
+			SHADE_LOG_INFO("no microphone: %s", error.c_str());
+		}
+	}
 
 	// Text copied either side (gdp-spec.md §7.9), offered only if this can
 	// watch the session's clipboard.
@@ -343,6 +369,10 @@ int main(int argc, char **argv) {
 	};
 	hooks.clipboard_received = [&](const std::string &text) { clipboard.set_text(text); };
 	hooks.clipboard_text = [&] { return clipboard.current(); };
+	hooks.microphone_reset = [&] { microphone.reset(); };
+	hooks.microphone_packet = [&](uint16_t seq, const uint8_t *data, size_t len) {
+		microphone.on_packet(seq, data, len);
+	};
 	hooks.input = [&](const gdp::session::InputEnvelope &env) {
 		if (env.has_key()) {
 			injector.key(env.key().hid_usage(), env.key().state() == gdp::session::KEY_STATE_PRESSED);

@@ -53,6 +53,9 @@ public:
 		std::vector<std::string> capabilities = {"color"};
 		// The audio stream's format (§6.8), if the session has audio.
 		std::optional<gdp::AudioFormat> audio;
+		// The microphone stream's format (§6.8, §10.1), if the session has
+		// a microphone; "microphone" is offered then.
+		std::optional<gdp::AudioFormat> microphone;
 	};
 
 	// What the session does with a viewer: the video pipeline and input.
@@ -79,6 +82,10 @@ public:
 		// as a viewer is accepted. UTF-8, LF line ends.
 		std::function<void(const std::string &text)> clipboard_received;
 		std::function<std::string()> clipboard_text;
+		// With "microphone" in effect (§10.1): a viewer was accepted, whose
+		// packets' seq starts at 0, and one of its Opus packets.
+		std::function<void()> microphone_reset;
+		std::function<void(uint16_t seq, const uint8_t *data, size_t len)> microphone_packet;
 	};
 
 	SessionServer(Config config, Hooks hooks);
@@ -149,6 +156,7 @@ private:
 		bool clipboard = false;
 		gdp::ClipboardEcho clipboard_echo;
 		uint16_t next_audio_seq = 0;
+		bool microphone = false;
 	};
 
 	void on_new_connection(std::unique_ptr<gdp::Connection> conn);

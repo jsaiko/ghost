@@ -23,21 +23,65 @@
 #include <string>
 
 #include "audio_log.hpp"
+#include "capture_endpoint.hpp"
+#include "float_format.hpp"
 #include "render_endpoint.hpp"
 
 namespace ghost_audio {
 
 namespace {
 
-// The output device's ID and endpoint GUID: the form MMDevAPI's own IDs
-// take, {0.0.0.00000000} for an output.
-constexpr wchar_t kRenderId[] = L"{0.0.0.00000000}.{6a3f5b2c-9d1e-4c7a-b8e2-3f4d5c6b7a81}";
-constexpr wchar_t kRenderGuid[] = L"{6a3f5b2c-9d1e-4c7a-b8e2-3f4d5c6b7a81}";
-constexpr wchar_t kFriendlyName[] = L"Remote Audio (Ghost)";
-constexpr wchar_t kDeviceDesc[] = L"Remote Audio";
+// What sets one device apart from the other.
+struct DeviceInfo {
+    EDataFlow flow;
+    // The ID and endpoint GUID: the form MMDevAPI's own IDs take,
+    // {0.0.0.00000000} for an output and {0.0.1.00000000} for an input.
+    const wchar_t* id;
+    const wchar_t* guid;
+    const wchar_t* friendly_name;
+    const wchar_t* description;
+    // Windows's own icons, as its devices name theirs.
+    const wchar_t* icon;
+    EndpointFormFactor form_factor;
+    uint32_t channels;
+};
+
+constexpr DeviceInfo kRender = {
+    eRender,
+    L"{0.0.0.00000000}.{6a3f5b2c-9d1e-4c7a-b8e2-3f4d5c6b7a81}",
+    L"{6a3f5b2c-9d1e-4c7a-b8e2-3f4d5c6b7a81}",
+    L"Remote Audio (Ghost)",
+    L"Remote Audio",
+    L"%windir%\\system32\\mmres.dll,-3010",
+    Speakers,
+    kRingChannels,
+};
+
+constexpr DeviceInfo kCapture = {
+    eCapture,
+    L"{0.0.1.00000000}.{c4e1a7d2-5b3f-4e8a-9d6c-2a7f1b8e3d94}",
+    L"{c4e1a7d2-5b3f-4e8a-9d6c-2a7f1b8e3d94}",
+    L"Remote Microphone (Ghost)",
+    L"Remote Microphone",
+    L"%windir%\\system32\\mmres.dll,-3014",
+    Microphone,
+    kMicRingChannels,
+};
+
 constexpr wchar_t kInterfaceName[] = L"Ghost";
-// Windows's own speakers icon, as its devices name theirs.
-constexpr wchar_t kIconPath[] = L"%windir%\\system32\\mmres.dll,-3010";
+
+// AudioCapture DWORD under ghost-wrds's key (wrds/config.hpp): whether
+// sessions get a microphone. 1, the default, or 0.
+bool capture_enabled()
+{
+    DWORD v = 1;
+    DWORD size = sizeof v;
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ghost\\wrds", L"AudioCapture", RRF_RT_REG_DWORD, nullptr, &v,
+                     &size) != ERROR_SUCCESS) {
+        return true;
+    }
+    return v != 0;
+}
 
 std::wstring guid_text(const GUID& g)
 {
@@ -85,24 +129,13 @@ HRESULT string_value(const wchar_t* s, PROPVARIANT* v)
     return S_OK;
 }
 
-// The engine's format: 32-bit float, 48 kHz stereo (render_endpoint.hpp).
-HRESULT format_value(PROPVARIANT* v)
+// The engine's format (float_format.hpp).
+HRESULT format_value(uint32_t channels, PROPVARIANT* v)
 {
-    auto* f = static_cast<WAVEFORMATEXTENSIBLE*>(CoTaskMemAlloc(sizeof(WAVEFORMATEXTENSIBLE)));
+    WAVEFORMATEXTENSIBLE* f = new_float_format(channels);
     if (!f) {
         return E_OUTOFMEMORY;
     }
-    *f = {};
-    f->Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
-    f->Format.nChannels = kChannels;
-    f->Format.nSamplesPerSec = kRate;
-    f->Format.wBitsPerSample = 32;
-    f->Format.nBlockAlign = static_cast<WORD>(kChannels * sizeof(float));
-    f->Format.nAvgBytesPerSec = kRate * f->Format.nBlockAlign;
-    f->Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
-    f->Samples.wValidBitsPerSample = 32;
-    f->dwChannelMask = KSAUDIO_SPEAKER_STEREO;
-    f->SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
     v->vt = VT_BLOB;
     v->blob.cbSize = sizeof(WAVEFORMATEXTENSIBLE);
     v->blob.pBlobData = reinterpret_cast<BYTE*>(f);
@@ -129,6 +162,8 @@ protected:
 
 class PropertyStore final : public RefCounted<IPropertyStore> {
 public:
+    explicit PropertyStore(const DeviceInfo& info) : info_(info) {}
+
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override
     {
         if (!out) {
@@ -171,30 +206,30 @@ public:
         }
         PropVariantInit(v);
         if (key == PKEY_Device_FriendlyName) {
-            return string_value(kFriendlyName, v);
+            return string_value(info_.friendly_name, v);
         }
         if (key == PKEY_Device_DeviceDesc) {
-            return string_value(kDeviceDesc, v);
+            return string_value(info_.description, v);
         }
         if (key == PKEY_DeviceInterface_FriendlyName) {
             return string_value(kInterfaceName, v);
         }
         if (key == PKEY_AudioEndpoint_GUID) {
-            return string_value(kRenderGuid, v);
+            return string_value(info_.guid, v);
         }
         if (key == PKEY_DeviceClass_IconPath) {
             // Without one, the taskbar's volume icon shows no device.
-            return string_value(kIconPath, v);
+            return string_value(info_.icon, v);
         }
         if (key == PKEY_AudioEngine_DeviceFormat || key == PKEY_AudioEngine_OEMFormat) {
-            return format_value(v);
+            return format_value(info_.channels, v);
         }
         if (key == PKEY_AudioEndpoint_FormFactor) {
             v->vt = VT_UI4;
-            v->ulVal = Speakers;
+            v->ulVal = info_.form_factor;
             return S_OK;
         }
-        if (key == PKEY_AudioEndpoint_PhysicalSpeakers) {
+        if (key == PKEY_AudioEndpoint_PhysicalSpeakers && info_.flow == eRender) {
             v->vt = VT_UI4;
             v->ulVal = KSAUDIO_SPEAKER_STEREO;
             return S_OK;
@@ -213,11 +248,12 @@ private:
         &PKEY_AudioEndpoint_GUID,          &PKEY_AudioEngine_DeviceFormat, &PKEY_AudioEngine_OEMFormat,
         &PKEY_AudioEndpoint_FormFactor,    &PKEY_AudioEndpoint_PhysicalSpeakers, &PKEY_DeviceClass_IconPath,
     };
+    const DeviceInfo& info_;
 };
 
 class Device final : public RefCounted<IMMDevice>, public IMMEndpoint {
 public:
-    explicit Device(DWORD session) : session_(session) {}
+    Device(const DeviceInfo& info, DWORD session) : info_(info), session_(session) {}
 
     ULONG STDMETHODCALLTYPE AddRef() override { return RefCounted::AddRef(); }
     ULONG STDMETHODCALLTYPE Release() override { return RefCounted::Release(); }
@@ -248,14 +284,25 @@ public:
             return E_POINTER;
         }
         *out = nullptr;
-        bool ours = riid == __uuidof(IAudioOutputEndpointRT) || riid == __uuidof(IAudioEndpoint) ||
-                    riid == __uuidof(IAudioEndpointRT) || riid == __uuidof(IAudioDeviceEndpoint) ||
-                    riid == __uuidof(IAudioEndpointControl);
+        bool render = info_.flow == eRender;
+        bool ours = riid == (render ? __uuidof(IAudioOutputEndpointRT) : __uuidof(IAudioInputEndpointRT)) ||
+                    riid == __uuidof(IAudioEndpoint) || riid == __uuidof(IAudioEndpointRT) ||
+                    riid == __uuidof(IAudioDeviceEndpoint) || riid == __uuidof(IAudioEndpointControl);
         if (!ours) {
             return E_NOINTERFACE;
         }
-        AUDIO_LOG(L"device: Activate(%s): the session's output, session %lu", iid_name(riid), session_);
-        RenderEndpoint* e = RenderEndpoint::create(session_);
+        AUDIO_LOG(L"device: Activate(%s): the session's %s, session %lu", iid_name(riid),
+                  render ? L"output" : L"microphone", session_);
+        if (render) {
+            RenderEndpoint* e = RenderEndpoint::create(session_);
+            if (!e) {
+                return E_OUTOFMEMORY;
+            }
+            HRESULT hr = e->QueryInterface(riid, out);
+            e->Release();
+            return hr;
+        }
+        CaptureEndpoint* e = CaptureEndpoint::create(session_);
         if (!e) {
             return E_OUTOFMEMORY;
         }
@@ -270,7 +317,7 @@ public:
         if (!out) {
             return E_POINTER;
         }
-        *out = new (std::nothrow) PropertyStore();
+        *out = new (std::nothrow) PropertyStore(info_);
         return *out ? S_OK : E_OUTOFMEMORY;
     }
 
@@ -279,7 +326,7 @@ public:
         if (!id) {
             return E_POINTER;
         }
-        *id = co_string(kRenderId);
+        *id = co_string(info_.id);
         return *id ? S_OK : E_OUTOFMEMORY;
     }
 
@@ -298,17 +345,20 @@ public:
         if (!flow) {
             return E_POINTER;
         }
-        *flow = eRender;
+        *flow = info_.flow;
         return S_OK;
     }
 
 private:
+    const DeviceInfo& info_;
     DWORD session_;
 };
 
 class Collection final : public RefCounted<IMMDeviceCollection> {
 public:
-    Collection(bool has_render, DWORD session) : has_render_(has_render), session_(session) {}
+    explicit Collection(DWORD session) : session_(session) {}
+
+    void add(const DeviceInfo& info) { devices_[count_++] = &info; }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override
     {
@@ -329,7 +379,7 @@ public:
         if (!count) {
             return E_POINTER;
         }
-        *count = has_render_ ? 1 : 0;
+        *count = count_;
         return S_OK;
     }
 
@@ -339,21 +389,22 @@ public:
             return E_POINTER;
         }
         *out = nullptr;
-        if (!has_render_ || i != 0) {
+        if (i >= count_) {
             return E_INVALIDARG;
         }
-        *out = new (std::nothrow) Device(session_);
+        *out = new (std::nothrow) Device(*devices_[i], session_);
         return *out ? S_OK : E_OUTOFMEMORY;
     }
 
 private:
-    bool has_render_;
+    const DeviceInfo* devices_[2] = {};
+    UINT count_ = 0;
     DWORD session_;
 };
 
 class Enumerator final : public RefCounted<IMMDeviceEnumerator> {
 public:
-    explicit Enumerator(DWORD session) : session_(session) {}
+    Enumerator(DWORD session, bool capture) : session_(session), capture_(capture) {}
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override
     {
@@ -375,9 +426,21 @@ public:
         if (!out) {
             return E_POINTER;
         }
-        bool render = (flow == eRender || flow == eAll) && (mask & DEVICE_STATE_ACTIVE);
-        *out = new (std::nothrow) Collection(render, session_);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        auto* c = new (std::nothrow) Collection(session_);
+        if (!c) {
+            *out = nullptr;
+            return E_OUTOFMEMORY;
+        }
+        if (mask & DEVICE_STATE_ACTIVE) {
+            if (flow == eRender || flow == eAll) {
+                c->add(kRender);
+            }
+            if ((flow == eCapture || flow == eAll) && capture_) {
+                c->add(kCapture);
+            }
+        }
+        *out = c;
+        return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE GetDefaultAudioEndpoint(EDataFlow flow, ERole, IMMDevice** out) override
@@ -386,10 +449,11 @@ public:
             return E_POINTER;
         }
         *out = nullptr;
-        if (flow != eRender) {
+        const DeviceInfo* info = flow == eRender ? &kRender : flow == eCapture && capture_ ? &kCapture : nullptr;
+        if (!info) {
             return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
         }
-        *out = new (std::nothrow) Device(session_);
+        *out = new (std::nothrow) Device(*info, session_);
         return *out ? S_OK : E_OUTOFMEMORY;
     }
 
@@ -399,27 +463,33 @@ public:
             return E_POINTER;
         }
         *out = nullptr;
-        bool ours = id && _wcsicmp(id, kRenderId) == 0;
-        if (!ours) {
+        const DeviceInfo* info = nullptr;
+        if (id && _wcsicmp(id, kRender.id) == 0) {
+            info = &kRender;
+        } else if (id && capture_ && _wcsicmp(id, kCapture.id) == 0) {
+            info = &kCapture;
+        }
+        if (!info) {
             return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
         }
-        *out = new (std::nothrow) Device(session_);
+        *out = new (std::nothrow) Device(*info, session_);
         return *out ? S_OK : E_OUTOFMEMORY;
     }
 
-    // The one device never comes or goes: nothing to tell.
+    // The devices never come or go: nothing to tell.
     HRESULT STDMETHODCALLTYPE RegisterEndpointNotificationCallback(IMMNotificationClient*) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE UnregisterEndpointNotificationCallback(IMMNotificationClient*) override { return S_OK; }
 
 private:
     DWORD session_;
+    bool capture_;
 };
 
 }  // namespace
 
 IMMDeviceEnumerator* create_enumerator(DWORD session)
 {
-    return new (std::nothrow) Enumerator(session);
+    return new (std::nothrow) Enumerator(session, capture_enabled());
 }
 
 }  // namespace ghost_audio

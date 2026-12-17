@@ -236,12 +236,30 @@ void SessionServer::accept_viewer(Pending *p, const gs::SessionHello &hello, con
 			viewer_->closed = true;
 		}
 	};
-	v->conn->on_datagram = [](const uint8_t *, size_t, uint64_t) {}; // no microphone yet
+	// §3.2, §10.1: the microphone is the only channel a viewer sends on,
+	// and only once accepted with "microphone"; anything else is dropped.
+	v->conn->on_datagram = [this](const uint8_t *data, size_t len, uint64_t) {
+		if (!viewer_ || viewer_->closed || !viewer_->accepted || !viewer_->microphone ||
+			gdp::peek_channel(data, len) != gdp::DatagramChannel::kMicrophone) {
+			return;
+		}
+		gdp::AudioDatagramHeader hdr;
+		const uint8_t *payload = nullptr;
+		size_t payload_len = 0;
+		if (!gdp::AudioDatagramHeader::decode(data, len, &hdr, &payload, &payload_len,
+				gdp::DatagramChannel::kMicrophone)) {
+			return;
+		}
+		if (hooks_.microphone_packet) {
+			hooks_.microphone_packet(hdr.seq, payload, payload_len);
+		}
+	};
 
 	std::vector<std::string> offered_caps(hello.capabilities().begin(), hello.capabilities().end());
 	std::vector<std::string> caps = gdp::negotiate_capabilities(offered_caps, config_.capabilities);
 	v->bt709 = gdp::has_capability(caps, gdp::kCapabilityColor);
 	v->clipboard = gdp::has_capability(caps, gdp::kCapabilityClipboard);
+	v->microphone = config_.microphone && gdp::has_capability(caps, gdp::kCapabilityMicrophone);
 
 	int width = 0;
 	int height = 0;
@@ -284,6 +302,16 @@ void SessionServer::accept_viewer(Pending *p, const gs::SessionHello &hello, con
 		audio->set_channels(config_.audio->channels);
 		audio->set_frame_ms(config_.audio->frame_ms);
 		audio->set_codec(config_.audio->codec);
+	}
+	if (v->microphone) {
+		gs::AudioConfig *mic = accept->mutable_microphone();
+		mic->set_sample_rate_hz(config_.microphone->sample_rate_hz);
+		mic->set_channels(config_.microphone->channels);
+		mic->set_frame_ms(config_.microphone->frame_ms);
+		mic->set_codec(config_.microphone->codec);
+		if (hooks_.microphone_reset) {
+			hooks_.microphone_reset();
+		}
 	}
 
 	// Pace datagrams at twice the ceiling: keyframes go out smoothly instead

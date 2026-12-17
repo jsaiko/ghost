@@ -50,6 +50,7 @@ add_executable(shade-session
   session/video_pipeline.cpp
   "${SHADE_PROTO_GEN_DIR}/shade_control.pb.cc"
   session/audio/audio_pipeline.cpp
+  session/audio/microphone.cpp
   session/capture/cursor_convert.cpp
   session/capture/dxgi_duplication.cpp
   session/clipboard/win_clipboard.cpp
@@ -106,6 +107,7 @@ target_link_libraries(ghost-wrds PRIVATE ole32 advapi32 bcrypt cfgmgr32 swdevice
 add_library(ghost-audio SHARED
   audio/dllmain.cpp
   audio/audio_log.cpp
+  audio/capture_endpoint.cpp
   audio/devices.cpp
   audio/render_endpoint.cpp
   audio/ghost-audio.def
@@ -115,7 +117,7 @@ target_compile_definitions(ghost-audio PRIVATE
 )
 target_compile_options(ghost-audio PRIVATE /W4 /permissive- /utf-8)
 set_property(TARGET ghost-audio PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-target_link_libraries(ghost-audio PRIVATE ole32)
+target_link_libraries(ghost-audio PRIVATE ole32 advapi32)
 
 # The provider against a stand-in for TermService (tests/wrds_test.cpp),
 # built from the same sources with a test pipe of its own.

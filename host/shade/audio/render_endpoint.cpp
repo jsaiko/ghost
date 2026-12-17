@@ -3,29 +3,18 @@
 
 #include "render_endpoint.hpp"
 
-#include <mmreg.h>
-#include <ks.h>
-#include <ksmedia.h>
-
 #include <cmath>
 #include <cstring>
 #include <new>
 
 #include "audio_log.hpp"
+#include "float_format.hpp"
 
 namespace ghost_audio {
 
 namespace {
 
 constexpr HNSTIME kHnsPerSecond = 10'000'000;
-
-int64_t qpc_hns()
-{
-    LARGE_INTEGER now, freq;
-    QueryPerformanceCounter(&now);
-    QueryPerformanceFrequency(&freq);
-    return static_cast<int64_t>(static_cast<double>(now.QuadPart) * kHnsPerSecond / freq.QuadPart);
-}
 
 }  // namespace
 
@@ -188,21 +177,10 @@ HRESULT RenderEndpoint::GetFrameFormat(WAVEFORMATEX** format)
     if (!format) {
         return E_POINTER;
     }
-    auto* f = static_cast<WAVEFORMATEXTENSIBLE*>(CoTaskMemAlloc(sizeof(WAVEFORMATEXTENSIBLE)));
+    WAVEFORMATEXTENSIBLE* f = new_float_format(kChannels);
     if (!f) {
         return E_OUTOFMEMORY;
     }
-    *f = {};
-    f->Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
-    f->Format.nChannels = kChannels;
-    f->Format.nSamplesPerSec = kRate;
-    f->Format.wBitsPerSample = 32;
-    f->Format.nBlockAlign = static_cast<WORD>(kChannels * sizeof(float));
-    f->Format.nAvgBytesPerSec = kRate * f->Format.nBlockAlign;
-    f->Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
-    f->Samples.wValidBitsPerSample = 32;
-    f->dwChannelMask = KSAUDIO_SPEAKER_STEREO;
-    f->SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
     *format = &f->Format;
     return S_OK;
 }
