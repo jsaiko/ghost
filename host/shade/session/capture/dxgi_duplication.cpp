@@ -127,6 +127,15 @@ FrameSource::Status DxgiDuplicationSource::capture(int timeout_ms, CaptureResult
 		if (!reports_pointer_) {
 			cursor_poller_.poll(POINT{rect_.left, rect_.top}, &cursor_, result);
 		}
+		// Duplication hands over an image only when the desktop next
+		// presents one, which a still desktop doesn't -- after a mode change
+		// (a viewer's resize) there would be no first frame at all. Have
+		// every window repaint, at most once a second, until there is one.
+		ULONGLONG now = GetTickCount64();
+		if (!has_image_ && now - last_nudge_ms_ >= 1000) {
+			last_nudge_ms_ = now;
+			RedrawWindow(nullptr, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+		}
 		return result->cursor_moved || result->cursor_shape_changed ? Status::kOk : Status::kTimeout;
 	}
 	if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) {
