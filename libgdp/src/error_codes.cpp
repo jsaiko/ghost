@@ -19,6 +19,7 @@ std::string describe_error_code(uint64_t code) {
 	case ErrorCode::kNotEntitled: return "not entitled to that host";
 	case ErrorCode::kLocalSessionActive: return "logged in locally on the host";
 	case ErrorCode::kAlreadyConnected: return "already connected from another client";
+	case ErrorCode::kOtherProtocolSession: return "the session is open under another protocol";
 	case ErrorCode::kHostOffline: return "host offline";
 	case ErrorCode::kHostFull: return "host has no free session slots";
 	case ErrorCode::kSessionStartFailed: return "session start failed";

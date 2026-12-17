@@ -407,6 +407,7 @@ change to the wire format changes the ALPN (§16).
 | 3 | `last_active_unix` | int64 | When a viewer was last seen, Unix seconds. |
 | 4 | `session_type` | string | The id of the desktop it runs. |
 | 5 | `viewer_attached` | bool | Another client is viewing it now (§6.4). |
+| 6 | `other_protocol` | string | Non-empty when it runs under another protocol, which this names for the user ("Remote Desktop", "the console"): it can only be logged out and replaced (§4.6). |
 
 `SessionType`:
 
@@ -420,6 +421,7 @@ change to the wire format changes the ALPN (§16).
 | # | Field | Type | Meaning |
 |---|---|---|---|
 | 1 | `session_type` | string | One of `SessionList.available_types`' ids, or empty for `default_type`. |
+| 2 | `log_out_other` | bool | The user agreed to log out their session under another protocol, for a new one (§4.6). |
 
 `SessionOpen` carries no size: the client asks for one in `SessionHello`
 (§6.2), on every connection, whether the session is new or not.
@@ -510,6 +512,18 @@ When that session's `viewer_attached` is set, another client is viewing
 it, and the session connection will need `take_over` (§6.4). A client
 SHOULD ask its user before sending `SessionOpen`, and end the login
 instead if they decline.
+
+A host whose desktops can also be reached another way (a Windows host's
+Remote Desktop sessions and console) may find the user's session running
+under that other protocol, where GDP cannot reconnect it. It lists that
+session with `other_protocol` naming the protocol for the user, and
+`viewer_attached` clear: the session can only be logged out, losing
+whatever work in it is unsaved, and a new one started. A client MUST ask
+its user before setting `SessionOpen.log_out_other`, saying so, and end
+the login instead if they decline. A host MUST NOT log the session out
+unless `log_out_other` is set; it answers a `SessionOpen` without it
+with `LobbyError{OTHER_PROTOCOL_SESSION}`. With it, the host logs the
+session out, waits for it to end, and starts a new one as above.
 
 ### 4.7 Redirect
 
@@ -2685,6 +2699,7 @@ and the session phase, which has no error message.
 | 22 | `NOT_ENTITLED` | From a broker: the selected device is not one of this user's (§5.3). |
 | 23 | `LOCAL_SESSION_ACTIVE` | The user has a graphical session at one of the host's own seats, so the host refuses the login (§4.5). |
 | 24 | `ALREADY_CONNECTED` | The session already has its viewer (§6.4). Sent only to a connection whose token verified. |
+| 25 | `OTHER_PROTOCOL_SESSION` | The user's session runs under another protocol, and `SessionOpen` did not set `log_out_other` (§4.6). |
 | **3x** | | **The host cannot take the session right now.** |
 | 30 | `HOST_OFFLINE` | From a broker: the selected device is not connected to it (§5.3). |
 | 31 | `HOST_FULL` | The host has no capacity for another session. |

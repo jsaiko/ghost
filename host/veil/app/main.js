@@ -301,10 +301,19 @@ $("prompt-form").addEventListener("submit", async (e) => {
 });
 
 async function chooseType(step) {
-  const open = async (session_type, text) => {
+  const open = async (session_type, text, log_out_other = false) => {
     busy(text);
-    handle(await api(`/api/flows/${flow}/open`, { session_type }));
+    handle(await api(`/api/flows/${flow}/open`, { session_type, log_out_other }));
   };
+  // Open under another protocol (a Windows host's Remote Desktop or console
+  // session): it can only be logged out for a new one, losing unsaved work.
+  const other = step.running.length > 0 && step.running[0].other_protocol;
+  if (other) {
+    if (!confirm(`Your session on ${deviceName} is open on ${other}, which can't be reconnected from here. Log it out and start a new session? Any unsaved work in it could be lost.`)) {
+      return backToDevices();
+    }
+    return open(step.running[0].session_type, `Logging out your other session on ${deviceName}…`, true);
+  }
   // One session per user: a running one is resumed whatever the type.
   if (step.running.length > 0) return open(step.running[0].session_type, `Resuming your session on ${deviceName}…`);
   if (step.types.length <= 1) return open("", `Starting your session on ${deviceName}…`);

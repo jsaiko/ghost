@@ -122,10 +122,12 @@ GreeterWindow::GreeterWindow(const BootConfig &config, const QString &run_dir, Q
 	choice_page_ = build_choice_page();
 	prompt_page_ = build_prompt_page();
 	take_over_page_ = build_take_over_page();
+	log_out_page_ = build_log_out_page();
 	pages_->addWidget(login_page_);
 	pages_->addWidget(choice_page_);
 	pages_->addWidget(prompt_page_);
 	pages_->addWidget(take_over_page_);
+	pages_->addWidget(log_out_page_);
 
 	auto *layout = new QVBoxLayout(this);
 	layout->addStretch(2);
@@ -284,6 +286,29 @@ QWidget *GreeterWindow::build_take_over_page() {
 	layout->addLayout(buttons);
 
 	connect(ok, &QPushButton::clicked, this, &GreeterWindow::take_over);
+	connect(cancel, &QPushButton::clicked, this, [this]() { back_to_login(); });
+	auto *escape = new QShortcut(Qt::Key_Escape, card);
+	connect(escape, &QShortcut::activated, this, [this]() { back_to_login(); });
+	return centered(card);
+}
+
+QWidget *GreeterWindow::build_log_out_page() {
+	auto *card = new QWidget;
+	auto *layout = new QVBoxLayout(card);
+	layout->setSpacing(12);
+	log_out_message_ = new QLabel; // ask_log_out() names the protocol
+	log_out_message_->setWordWrap(true);
+	auto *buttons = new QHBoxLayout;
+	auto *cancel = new QPushButton("Cancel");
+	auto *ok = new QPushButton("Log out and reconnect");
+	cancel->setDefault(true);
+	buttons->addWidget(cancel);
+	buttons->addStretch();
+	buttons->addWidget(ok);
+	layout->addWidget(log_out_message_);
+	layout->addLayout(buttons);
+
+	connect(ok, &QPushButton::clicked, this, &GreeterWindow::log_out_other);
 	connect(cancel, &QPushButton::clicked, this, [this]() { back_to_login(); });
 	auto *escape = new QShortcut(Qt::Key_Escape, card);
 	connect(escape, &QShortcut::activated, this, [this]() { back_to_login(); });
@@ -567,6 +592,12 @@ void GreeterWindow::choose_device(const std::vector<gdp::DeviceInfo> &devices) {
 void GreeterWindow::choose_session(const gdp::SessionListInfo &list) {
 	// One session per user: a running one is resumed whatever is asked for.
 	if (!list.running.empty()) {
+		// Open under another protocol: GDP can't reconnect it, only have the
+		// host log it out for a new one, which loses unsaved work.
+		if (!list.running.front().other_protocol.empty()) {
+			ask_log_out(list.running.front().session_type, list.running.front().other_protocol);
+			return;
+		}
 		// Open on another client: ask now, while the login can still go on,
 		// rather than let spectre be refused.
 		if (list.running.front().viewer_attached) {
@@ -704,6 +735,25 @@ void GreeterWindow::take_over() {
 	pages_->setCurrentWidget(login_page_);
 	login_client_->open_session(take_over_type_);
 	set_status("Taking over your session…");
+}
+
+void GreeterWindow::ask_log_out(const std::string &session_type, const std::string &protocol) {
+	take_over_type_ = session_type;
+	log_out_message_->setText(QString("Your session is open on %1, which can't be reconnected from here. Log it "
+									  "out and start a new session? Any unsaved work in it could be lost.")
+								  .arg(QString::fromStdString(protocol)));
+	set_status(QString());
+	pages_->setCurrentWidget(log_out_page_);
+	log_out_page_->setFocus();
+}
+
+void GreeterWindow::log_out_other() {
+	if (!login_client_) {
+		return;
+	}
+	pages_->setCurrentWidget(login_page_);
+	login_client_->open_session(take_over_type_, true);
+	set_status("Logging out your other session…");
 }
 
 void GreeterWindow::launch_spectre(const QString &host, uint16_t port, const QString &token,

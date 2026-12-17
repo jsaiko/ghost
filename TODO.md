@@ -11,6 +11,11 @@ Limitations section.
   `plasmalogin-autologin` aren't in `DEFAULT_SERVICES`), and outside
   Debian nothing hooks ghostlogin in: docs/install/host.md should say
   which line to add to the display manager's PAM stack.
+- ghostd still refuses a login while the user is at the console
+  (`LOCAL_SESSION_ACTIVE`). It could offer what shade does
+  (gdp-spec.md §4.6): list that session with
+  `SessionInfo.other_protocol = "the console"` and, on a `SessionOpen`
+  with `log_out_other`, end the local session and start a GDP one.
 
 ## Veil
 

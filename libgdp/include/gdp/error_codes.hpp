@@ -27,11 +27,12 @@ enum class ErrorCode : uint64_t {
 	kUnsupported = 15,        // a stream kind or feature the peer doesn't implement or didn't negotiate
 
 	// 2x: who you are and what you may use.
-	kAuthFailed = 20,         // PAM/token auth failed
-	kHostAuthFailed = 21,     // Veil: Veil accepted the password, the host refused it
-	kNotEntitled = 22,        // Veil: the selected device isn't one of this user's
-	kLocalSessionActive = 23, // this user is logged in on the host itself (ghostd refuses the login)
-	kAlreadyConnected = 24,   // this user's session already has its one viewer
+	kAuthFailed = 20,           // PAM/token auth failed
+	kHostAuthFailed = 21,       // Veil: Veil accepted the password, the host refused it
+	kNotEntitled = 22,          // Veil: the selected device isn't one of this user's
+	kLocalSessionActive = 23,   // this user is logged in on the host itself (ghostd refuses the login)
+	kAlreadyConnected = 24,     // this user's session already has its one viewer
+	kOtherProtocolSession = 25, // the session runs under another protocol; no SessionOpen.log_out_other
 
 	// 3x: the host can't take the session right now.
 	kHostOffline = 30,        // Veil: the selected device isn't connected to it

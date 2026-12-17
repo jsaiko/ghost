@@ -35,7 +35,8 @@ use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::RemoteDesktop::{
-    WTSActive, WTSEnumerateSessionsW, WTSFreeMemory, WTSLogoffSession, WTSQueryUserToken,
+    WTSActive, WTSClientProductId, WTSEnumerateSessionsW, WTSFreeMemory, WTSLogoffSession,
+    WTSQuerySessionInformationW, WTSQueryUserToken, WTSSessionInfo, WTSINFOW, WTS_INFO_CLASS,
     WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
 };
 use windows_sys::Win32::System::Threading::{
@@ -244,8 +245,44 @@ fn token_is(token: HANDLE, sid: &str) -> bool {
     }
 }
 
-/// The account's Windows sessions: (id, connected) for each.
-fn account_sessions(account: &Account) -> Result<Vec<(u32, bool)>> {
+/// The client product id ghost-wrds gives its sessions (wrds/pipe_link.hpp's
+/// kGdpClientProductId): "GD".
+const GDP_CLIENT_PRODUCT_ID: u16 = 0x4744;
+
+/// One of the account's Windows sessions.
+struct AccountSession {
+    id: u32,
+    /// The WinStation it's connected through: `Console`, `RDP-Tcp#3`,
+    /// ghost-wrds's `GDP-Tcp#5` ...; empty while it's disconnected.
+    winstation: String,
+    /// The last client's product id (WTSClientProductId): ghost-wrds's
+    /// GDP_CLIENT_PRODUCT_ID, an RDP client's 1, the console's 0.
+    product_id: u16,
+}
+
+impl AccountSession {
+    /// Whether GDP connected it last, which is what lets ghost-wrds
+    /// reconnect it: TermService reconnects only a session of the protocol
+    /// asking.
+    fn is_gdp(&self) -> bool {
+        is_gdp_winstation(&self.winstation) || (self.winstation.is_empty() && self.product_id == GDP_CLIENT_PRODUCT_ID)
+    }
+
+    /// The protocol it's under, for the user.
+    fn protocol(&self) -> &'static str {
+        let w = self.winstation.to_ascii_lowercase();
+        if w == "console" || (w.is_empty() && self.product_id == 0) {
+            "the console"
+        } else if w.starts_with("vmware-rds") {
+            "VMware Horizon"
+        } else {
+            "Remote Desktop"
+        }
+    }
+}
+
+/// The account's Windows sessions.
+fn account_sessions(account: &Account) -> Result<Vec<AccountSession>> {
     let mut infos: *mut WTS_SESSION_INFOW = ptr::null_mut();
     let mut count = 0u32;
     if unsafe { WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut infos, &mut count) } == 0 {
@@ -259,7 +296,11 @@ fn account_sessions(account: &Account) -> Result<Vec<(u32, bool)>> {
             continue; // no user signed in there
         }
         if token_is(token, &account.sid) {
-            found.push((s.SessionId, s.State == WTSActive));
+            found.push(AccountSession {
+                id: s.SessionId,
+                winstation: unsafe { wide_to_string(s.pWinStationName) },
+                product_id: query_u16(s.SessionId, WTSClientProductId).unwrap_or(0),
+            });
         }
         unsafe { CloseHandle(token) };
     }
@@ -267,32 +308,27 @@ fn account_sessions(account: &Account) -> Result<Vec<(u32, bool)>> {
     Ok(found)
 }
 
-/// The account's interactive Windows session, connected and showing a
-/// desktop. Err with a message for the user when there is none (a
-/// disconnected session has no display to capture).
-fn user_session(account: &Account) -> Result<u32> {
-    let sessions = account_sessions(account)?;
-    match sessions.iter().find(|(_, active)| *active) {
-        Some((id, _)) => Ok(*id),
-        None if !sessions.is_empty() => bail!(
-            "{}'s Windows session on this host is disconnected; reconnect it (console or Remote Desktop) first",
-            account.name
-        ),
-        None => bail!("{} is not signed in to Windows on this host; sign in there (console or Remote Desktop) first", account.name),
+/// Windows session `id`'s connect state (WTS_CONNECTSTATE_CLASS), if it exists.
+fn session_state(id: u32) -> Option<i32> {
+    let mut infos: *mut WTS_SESSION_INFOW = ptr::null_mut();
+    let mut count = 0u32;
+    if unsafe { WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut infos, &mut count) } == 0 {
+        return None;
     }
+    let sessions = unsafe { std::slice::from_raw_parts(infos, count as usize) };
+    let state = sessions.iter().find(|s| s.SessionId == id).map(|s| s.State);
+    unsafe { WTSFreeMemory(infos.cast()) };
+    state
 }
 
 /// Whether Windows session `id` is connected (WTSActive).
 pub fn session_active(id: u32) -> bool {
-    let mut infos: *mut WTS_SESSION_INFOW = ptr::null_mut();
-    let mut count = 0u32;
-    if unsafe { WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut infos, &mut count) } == 0 {
-        return false;
-    }
-    let sessions = unsafe { std::slice::from_raw_parts(infos, count as usize) };
-    let active = sessions.iter().any(|s| s.SessionId == id && s.State == WTSActive);
-    unsafe { WTSFreeMemory(infos.cast()) };
-    active
+    session_state(id) == Some(WTSActive)
+}
+
+/// Whether Windows session `id` still exists.
+pub fn session_exists(id: u32) -> bool {
+    session_state(id).is_some()
 }
 
 /// Logs Windows session `id` off, as its user signing out would; returns
@@ -304,14 +340,76 @@ pub fn log_off(id: u32) -> Result<()> {
     Ok(())
 }
 
-/// Whether the account has a connected interactive Windows session here.
-pub fn has_active_session(account: &Account) -> bool {
-    user_session(account).is_ok()
-}
-
 /// Whether the account has a Windows session here, connected or not.
 pub fn has_session(account: &Account) -> bool {
     account_sessions(account).is_ok_and(|s| !s.is_empty())
+}
+
+/// A Windows session of the account's under another protocol: the
+/// console's, or one an RDP or Horizon client connected last. GDP can't
+/// reconnect it (TermService would sign the user in to a second session),
+/// only log it out for a new one (gdp-spec.md §4.6).
+pub struct OtherProtocolSession {
+    pub id: u32,
+    /// "Remote Desktop", "the console", "VMware Horizon".
+    pub protocol: &'static str,
+    /// When the user signed in to it.
+    pub logon_unix: i64,
+}
+
+/// The account's Windows session under another protocol, if any.
+pub fn other_protocol_session(account: &Account) -> Option<OtherProtocolSession> {
+    let s = account_sessions(account).ok()?.into_iter().find(|s| !s.is_gdp())?;
+    Some(OtherProtocolSession { id: s.id, protocol: s.protocol(), logon_unix: logon_unix(s.id).unwrap_or(0) })
+}
+
+/// Whether `winstation` is one of ghost-wrds's connections (GDP-Tcp#N).
+fn is_gdp_winstation(winstation: &str) -> bool {
+    let prefix = crate::wrds::WINSTATION;
+    winstation.len() >= prefix.len()
+        && winstation[..prefix.len()].eq_ignore_ascii_case(prefix)
+        && matches!(winstation.as_bytes().get(prefix.len()), None | Some(b'#'))
+}
+
+/// A 16-bit piece of Windows session `id`'s information.
+fn query_u16(id: u32, class: WTS_INFO_CLASS) -> Option<u16> {
+    let mut info: *mut u16 = ptr::null_mut();
+    let mut len = 0u32;
+    if unsafe { WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, id, class, &mut info, &mut len) } == 0 {
+        return None;
+    }
+    let value = (len >= 2).then(|| unsafe { *info });
+    unsafe { WTSFreeMemory(info.cast()) };
+    value
+}
+
+/// When the user signed in to Windows session `id`, in Unix seconds.
+fn logon_unix(id: u32) -> Option<i64> {
+    let mut info: *mut u16 = ptr::null_mut();
+    let mut len = 0u32;
+    if unsafe { WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, id, WTSSessionInfo, &mut info, &mut len) } == 0 {
+        return None;
+    }
+    let logon = if len as usize >= std::mem::size_of::<WTSINFOW>() {
+        Some(unsafe { (*(info as *const WTSINFOW)).LogonTime })
+    } else {
+        None
+    };
+    unsafe { WTSFreeMemory(info.cast()) };
+    // A FILETIME: 100 ns intervals since 1601.
+    logon.filter(|t| *t > 0).map(|t| t / 10_000_000 - 11_644_473_600)
+}
+
+/// A NUL-terminated UTF-16 string from Windows.
+unsafe fn wide_to_string(p: *const u16) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let mut len = 0;
+    while *p.add(len) != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
 }
 
 /// This process's token (LocalSystem's), as a primary token for Windows
@@ -369,13 +467,6 @@ fn pipe(child_reads: bool) -> Result<(HANDLE, HANDLE)> {
     let (ours, theirs) = if child_reads { (write, read) } else { (read, write) };
     unsafe { SetHandleInformation(ours, HANDLE_FLAG_INHERIT, 0) };
     Ok((ours, theirs))
-}
-
-/// Starts `exe -S args...` in the account's interactive Windows session, as
-/// spawn_in_session does.
-pub fn spawn_in_user_session(exe: &Path, args: &[String], account: &Account, log: File) -> Result<Spawned> {
-    let session_id = user_session(account)?;
-    spawn_in_session(exe, args, session_id, log)
 }
 
 fn quote(arg: &str) -> String {
@@ -507,5 +598,47 @@ impl EncodeWideNul for std::ffi::OsStr {
     fn encode_wide_nul(&self) -> Vec<u16> {
         use std::os::windows::ffi::OsStrExt;
         self.encode_wide().chain(std::iter::once(0)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_gdp_winstation, AccountSession, GDP_CLIENT_PRODUCT_ID};
+
+    #[test]
+    fn gdp_winstations_are_ghost_wrds_connections() {
+        assert!(is_gdp_winstation("GDP-Tcp#5"));
+        assert!(is_gdp_winstation("gdp-tcp#12"));
+        assert!(is_gdp_winstation("GDP-Tcp"));
+        assert!(!is_gdp_winstation("Console"));
+        assert!(!is_gdp_winstation("RDP-Tcp#0"));
+        assert!(!is_gdp_winstation("GDP-Tcpx#1"));
+        assert!(!is_gdp_winstation(""));
+    }
+
+    fn session(winstation: &str, product_id: u16) -> AccountSession {
+        AccountSession { id: 1, winstation: winstation.into(), product_id }
+    }
+
+    #[test]
+    fn sessions_are_gdp_by_winstation_or_last_client() {
+        // Connected: by the WinStation, whatever the last client was.
+        assert!(session("GDP-Tcp#3", GDP_CLIENT_PRODUCT_ID).is_gdp());
+        assert!(!session("RDP-Tcp#0", 1).is_gdp());
+        assert!(!session("RDP-Tcp#0", GDP_CLIENT_PRODUCT_ID).is_gdp());
+        assert!(!session("Console", 0).is_gdp());
+        // Disconnected: by the last client's product id.
+        assert!(session("", GDP_CLIENT_PRODUCT_ID).is_gdp());
+        assert!(!session("", 1).is_gdp());
+        assert!(!session("", 0).is_gdp());
+    }
+
+    #[test]
+    fn other_protocols_are_named_for_the_user() {
+        assert_eq!(session("Console", 0).protocol(), "the console");
+        assert_eq!(session("", 0).protocol(), "the console");
+        assert_eq!(session("RDP-Tcp#0", 1).protocol(), "Remote Desktop");
+        assert_eq!(session("", 1).protocol(), "Remote Desktop");
+        assert_eq!(session("VMware-RDS#2", 1).protocol(), "VMware Horizon");
     }
 }

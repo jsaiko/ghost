@@ -54,13 +54,28 @@ same options as `serve`; run it again to update. `shade uninstall`
 removes it all but the state in `%ProgramData%\ghost\shade` (the host
 certificate, `shade.log`, and each session's log under `logs`).
 
-As the service, shade serves every account that can sign in here: it
-starts `shade-session` in the user's connected Windows session (console,
-RDP or Horizon). Someone with no connected session is
-signed in to one through `ghost-wrds` -- a new one, or their disconnected
-one -- with the password they gave the lobby, and the service keeps that
-connection while their session runs. A running session whose Windows
-session got disconnected is reconnected the same way when they come back.
+As the service, shade serves every account that can sign in here, each
+in a Windows session connected to GDP through `ghost-wrds`, with the
+password they gave the lobby: a new one, or their disconnected one. The
+service keeps that connection while their session runs. A running
+session whose Windows session got disconnected is reconnected the same
+way when they come back.
+
+A session the user has under another protocol -- at the console, or one
+an RDP or Horizon client connected last -- GDP can't reconnect:
+TermService reconnects only a session of the protocol asking, and signs
+the user in to a second one otherwise (Horizon can't either, and offers
+to log it out). So the lobby lists it with `other_protocol` (gdp-spec.md
+§4.6), spectre asks whether to log it out, losing unsaved work, and a
+`SessionOpen` with `log_out_other` logs it out and starts a new session;
+without it, the lobby refuses with `OTHER_PROTOCOL_SESSION`. ghost-wrds
+marks its sessions with a client product id of its own ("GD",
+`WTSClientProductId`), which is how shade tells a disconnected GDP
+session from one RDP left. The other way round, the console or another
+client taking a GDP session ends the viewer, with `ENDED_BY_LOCAL_LOGIN`
+(the console) or `TAKEN_OVER`. shade never streams a session where it's
+connected; watching one alongside its user would be shadowing, which it
+doesn't do yet.
 
 `shade-session` runs as SYSTEM in the user's Windows session, as
 Horizon's Blast worker does, and follows its input desktop: the viewer
@@ -147,8 +162,8 @@ The session is the size the viewer asks for (`SessionHello.displays`,
 service, which passes it to ghost-wrds, which hands it to the driver
 (`IOCTL_GHOST_IDD_SET_SIZE`, `idd/ghost_idd_ioctl.h`) through the device
 handle TermService gives it; the driver offers the size as a mode and
-lays the session out at it, and the frames announce the new size. A
-console or RDP session keeps its own size. `shade-probe -r WxH -R WxH`
+lays the session out at it, and the frames announce the new size. Under
+`shade serve`, its own Windows session keeps its size. `shade-probe -r WxH -R WxH`
 asks for sizes, in the hello and halfway through.
 
 The pointer is a hardware cursor (`IddCxMonitorSetupHardwareCursor`): Windows
@@ -231,7 +246,7 @@ however much the viewer sends. Turn it on per user, or for everyone with
 the Group Policy *App Privacy → Let Windows apps access the microphone*
 (`LetAppsAccessMicrophone` = 1, Force Allow).
 
-Not yet: audio for console sessions, and a signature (Microsoft asks for one, so
+Not yet: a signature (Microsoft asks for one, so
 that protected processes can load it).
 
 ## shade-session

@@ -11,11 +11,13 @@
 //! service stopping) ends the session process.
 //!
 //! Where it runs is launch.rs's business: as the service, in the user's
-//! own interactive Windows session; under `shade serve`, beside this
-//! process. When the user has no connected Windows session, the service
-//! has TermService sign them in to one -- new, or their disconnected one --
-//! through the RDS protocol provider (wrds.rs), and keeps that connection
-//! for as long as the session runs.
+//! own Windows session; under `shade serve`, beside this process. As the
+//! service, it has TermService connect that session to GDP through the RDS
+//! protocol provider (wrds.rs) -- a new one, or their disconnected one --
+//! and keeps that connection for as long as the session runs. A session of
+//! theirs under another protocol (the console, RDP, Horizon), which GDP
+//! can't reconnect, is logged out first if they agree, as Horizon does.
+//! There is no streaming a session where it's connected.
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -41,6 +43,7 @@ use crate::wrds;
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// gdp-spec.md §12 codes a session start can fail with.
+pub const OTHER_PROTOCOL_SESSION: u32 = 25;
 pub const HOST_FULL: u32 = 31;
 pub const SESSION_START_FAILED: u32 = 32;
 
@@ -132,6 +135,9 @@ const NEW_SESSION_SIZE: (u32, u32) = (1920, 1080);
 /// How long a Windows session TermService just created has to take a
 /// process.
 const SPAWN_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long Windows has to log out the user's session under another
+/// protocol (log_out_other_protocol).
+const LOG_OUT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Where sessions start.
 pub enum LaunchMode {
@@ -191,6 +197,49 @@ async fn sign_in(
     Ok((link, session_id, devices))
 }
 
+/// Logs out the account's Windows session under another protocol -- the
+/// console's, or an RDP or Horizon client's -- which GDP can't reconnect
+/// (TermService would sign them in to a second session), and returns once
+/// it's gone, for a new one to start. Only when `log_out_other`: the client
+/// asked its user, the lobby having listed the session with other_protocol
+/// (gdp-spec.md §4.6). Without it, OTHER_PROTOCOL_SESSION. The session
+/// logged out, if there was one.
+async fn log_out_other_protocol(account: &Account, log_out_other: bool) -> Result<Option<u32>, StartError> {
+    let fail = |message: String| StartError { code: SESSION_START_FAILED, message };
+    let Some(other) = launch::other_protocol_session(account) else {
+        return Ok(None);
+    };
+    if !log_out_other {
+        return Err(StartError {
+            code: OTHER_PROTOCOL_SESSION,
+            message: format!(
+                "{}'s Windows session {} is open on {}; it can only be logged out",
+                account.name, other.id, other.protocol
+            ),
+        });
+    }
+    tracing::info!(
+        "{} agreed to log out Windows session {} on {} for a GDP session; logging it out",
+        account.name,
+        other.id,
+        other.protocol
+    );
+    launch::log_off(other.id).map_err(|e| fail(format!("{e:#}")))?;
+    let deadline = tokio::time::Instant::now() + LOG_OUT_TIMEOUT;
+    while launch::session_exists(other.id) {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(fail(format!(
+                "Windows did not log out session {} within {}s",
+                other.id,
+                LOG_OUT_TIMEOUT.as_secs()
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tracing::info!("{}'s Windows session {} is logged out", account.name, other.id);
+    Ok(Some(other.id))
+}
+
 fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     rand::rng().fill_bytes(&mut buf);
@@ -229,21 +278,47 @@ impl Sessions {
         map.get(sid).filter(|s| s.alive()).cloned()
     }
 
+    /// The account's Windows session under another protocol (the console,
+    /// RDP, Horizon), which starting their session logs out. None under
+    /// `shade serve`, which streams its own Windows session as it is.
+    pub fn other_protocol_session(&self, account: &Account) -> Option<launch::OtherProtocolSession> {
+        match self.config.mode {
+            LaunchMode::InSession { .. } => launch::other_protocol_session(account),
+            LaunchMode::Child => None,
+        }
+    }
+
     fn lock_for(&self, sid: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.locks.lock().unwrap().entry(sid.to_string()).or_default().clone()
     }
 
     /// The account's session: the running one whatever type was asked for
     /// (gdp-spec.md §4.6), or a new one -- signing them in to Windows with
-    /// `credentials` first, if need be and they're given.
+    /// `credentials` first, if need be and they're given. Their session
+    /// under another protocol, if any, is logged out first when
+    /// `log_out_other`, and refused (OTHER_PROTOCOL_SESSION) when not.
     pub async fn ensure(
         self: &Arc<Self>,
         account: &Account,
         session_type: &str,
         credentials: Option<&Credentials>,
+        log_out_other: bool,
     ) -> Result<Arc<Session>, StartError> {
         let lock = self.lock_for(&account.sid);
         let _held = lock.lock().await;
+        if matches!(self.config.mode, LaunchMode::InSession { .. }) {
+            if let Some(gone) = log_out_other_protocol(account, log_out_other).await? {
+                // A shade-session still in it (one whose Windows session the
+                // console or another client took, not yet ended) went with
+                // it: let it be gone before starting another.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                while self.find(&account.sid).is_some_and(|s| s.windows_session == Some(gone))
+                    && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
         if let Some(s) = self.find(&account.sid) {
             if s.session_type != session_type {
                 tracing::info!(
@@ -252,9 +327,8 @@ impl Sessions {
                     s.session_type
                 );
             }
-            // Its Windows session disconnected (TermService restarted, or
-            // another client took it): reconnect it, which has no display
-            // to capture otherwise.
+            // Its Windows session disconnected (TermService restarted): reconnect
+            // it, which has no display to capture otherwise.
             if let (Some(windows_session), Some(credentials)) = (s.windows_session, credentials) {
                 if !launch::session_active(windows_session) {
                     let (link, reconnected, devices) =
@@ -316,53 +390,53 @@ impl Sessions {
                         .map_err(|e| fail(format!("cannot open {}: {e}", log_path.display())))
                 };
                 let label = |windows_session: u32| format!("Windows session {windows_session} for {}", account.name);
-                match credentials {
-                    Some(credentials) if !launch::has_active_session(account) => {
-                        let request = sign_in_request(account, credentials);
-                        let windows_session = if launch::has_session(account) {
-                            // Their disconnected session, which TermService
-                            // reconnects by way of a session it creates only
-                            // to move the connection out of: only the one
-                            // they're signed in to is worth starting in.
-                            let (link, windows_session, made) =
-                                sign_in(account, &request).await.map_err(|e| fail(format!("{e:#}")))?;
-                            windows_connection = Some(link.hold(label(windows_session)));
-                            devices = made;
-                            windows_session
-                        } else {
-                            // A new session: started in at once, so the
-                            // viewer sees Windows's sign-in screens, as an
-                            // RDP client would, and sized to it from the
-                            // start.
-                            tracing::info!("{} has no Windows session here; asking TermService for one", account.name);
-                            let begun = wrds::begin_sign_in(&request).await.map_err(|e| fail(format!("{e:#}")))?;
-                            let windows_session = begun.session_id;
-                            devices = begun.devices;
-                            windows_connection = Some(if begun.signed_in {
-                                begun.link.hold(label(windows_session))
-                            } else {
-                                let (tx, rx) = oneshot::channel();
-                                signing_in = Some(rx);
-                                begun.link.hold_signing_in(label(windows_session), Some(tx))
-                            });
-                            windows_session
-                        };
-                        // A session TermService just created may not take
-                        // a process for a moment.
-                        let deadline = tokio::time::Instant::now() + SPAWN_TIMEOUT;
-                        loop {
-                            match launch::spawn_in_session(exe, args, windows_session, open_log()?) {
-                                Ok(s) => break s,
-                                Err(e) if tokio::time::Instant::now() < deadline => {
-                                    tracing::debug!("{e:#}; trying again");
-                                    tokio::time::sleep(Duration::from_millis(250)).await;
-                                }
-                                Err(e) => return Err(fail(e.to_string())),
-                            }
+                // Sessions are ghost-wrds's: a disconnected one reconnected,
+                // or a new one created, with the password the user signed in
+                // with (one under another protocol is logged out by now).
+                let Some(credentials) = credentials else {
+                    return Err(fail(format!("signing {} in to Windows needs their password", account.name)));
+                };
+                let request = sign_in_request(account, credentials);
+                let windows_session = if launch::has_session(account) {
+                    // Their disconnected session, which TermService
+                    // reconnects by way of a session it creates only
+                    // to move the connection out of: only the one
+                    // they're signed in to is worth starting in.
+                    let (link, windows_session, made) =
+                        sign_in(account, &request).await.map_err(|e| fail(format!("{e:#}")))?;
+                    windows_connection = Some(link.hold(label(windows_session)));
+                    devices = made;
+                    windows_session
+                } else {
+                    // A new session: started in at once, so the
+                    // viewer sees Windows's sign-in screens, as an
+                    // RDP client would, and sized to it from the
+                    // start.
+                    tracing::info!("{} has no Windows session here; asking TermService for one", account.name);
+                    let begun = wrds::begin_sign_in(&request).await.map_err(|e| fail(format!("{e:#}")))?;
+                    let windows_session = begun.session_id;
+                    devices = begun.devices;
+                    windows_connection = Some(if begun.signed_in {
+                        begun.link.hold(label(windows_session))
+                    } else {
+                        let (tx, rx) = oneshot::channel();
+                        signing_in = Some(rx);
+                        begun.link.hold_signing_in(label(windows_session), Some(tx))
+                    });
+                    windows_session
+                };
+                // A session TermService just created may not take
+                // a process for a moment.
+                let deadline = tokio::time::Instant::now() + SPAWN_TIMEOUT;
+                loop {
+                    match launch::spawn_in_session(exe, args, windows_session, open_log()?) {
+                        Ok(s) => break s,
+                        Err(e) if tokio::time::Instant::now() < deadline => {
+                            tracing::debug!("{e:#}; trying again");
+                            tokio::time::sleep(Duration::from_millis(250)).await;
                         }
+                        Err(e) => return Err(fail(e.to_string())),
                     }
-                    _ => launch::spawn_in_user_session(exe, args, account, open_log()?)
-                        .map_err(|e| fail(e.to_string()))?,
                 }
             }
         };
@@ -489,8 +563,8 @@ impl Sessions {
                         );
                     }
                     Ok(SessionToService { msg: Some(session_to_service::Msg::Resize(r)) }) => {
-                        // Only a Windows session ghost-wrds signed in can be
-                        // resized: a console or RDP one is its own size.
+                        // Only a Windows session ghost-wrds connected can be
+                        // resized: `shade serve`'s own is its own size.
                         match s.windows_connection.lock().unwrap().as_ref() {
                             Some(held) => {
                                 tracing::info!("session {}: resizing to {}x{}", s.id, r.width, r.height);

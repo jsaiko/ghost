@@ -42,6 +42,11 @@ struct RunningSessionInfo {
 	// Another client is viewing it now: connecting needs take_over
 	// (gdp-spec.md §6.4), which the user should be asked about first.
 	bool viewer_attached = false;
+	// Non-empty when it runs under another protocol, named here ("Remote
+	// Desktop", "the console"): the host can only log it out and start a
+	// new one, with open_session(type, true), which the user must be asked
+	// about first (gdp-spec.md §4.6).
+	std::string other_protocol;
 };
 
 struct SessionListInfo {
@@ -107,7 +112,9 @@ public:
 	void select_device(const std::string &device_id);
 	// `type_id` must be one of SessionListInfo::types' ids from the
 	// preceding on_session_list, or empty to mean "use default_type".
-	void open_session(const std::string &type_id);
+	// `log_out_other`: the user agreed to log out their session running
+	// under another protocol (RunningSessionInfo::other_protocol).
+	void open_session(const std::string &type_id, bool log_out_other = false);
 
 	// Fires once, on success: `token` is opaque and expires at
 	// `expiry_unix` (gdp-spec.md §4) -- hand all four straight to

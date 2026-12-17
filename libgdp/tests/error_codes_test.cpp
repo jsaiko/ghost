@@ -43,6 +43,8 @@ constexpr Pinned kTable[] = {
 		"logged in locally on the host"},
 	{gdp::ErrorCode::kAlreadyConnected, gdp::lobby::LOBBY_ERROR_ALREADY_CONNECTED, 24,
 		"already connected from another client"},
+	{gdp::ErrorCode::kOtherProtocolSession, gdp::lobby::LOBBY_ERROR_OTHER_PROTOCOL_SESSION, 25,
+		"the session is open under another protocol"},
 	{gdp::ErrorCode::kHostOffline, gdp::lobby::LOBBY_ERROR_HOST_OFFLINE, 30, "host offline"},
 	{gdp::ErrorCode::kHostFull, gdp::lobby::LOBBY_ERROR_HOST_FULL, 31, "host has no free session slots"},
 	{gdp::ErrorCode::kSessionStartFailed, gdp::lobby::LOBBY_ERROR_SESSION_START_FAILED, 32,
@@ -79,7 +81,7 @@ int main() {
 		bool grouped = gdp::error_group(code) >= 10 && gdp::error_group(code) <= 40;
 		assert(grouped == (text.rfind("application error", 0) != 0));
 	}
-	assert(gdp::describe_error_code(25) == "access refused (application error 25)");
+	assert(gdp::describe_error_code(26) == "access refused (application error 26)");
 	assert(gdp::describe_error_code(999) == "application error 999");
 	assert(gdp::error_group(0) == 0 && gdp::error_group(9) == 0 && gdp::error_group(24) == 20);
 

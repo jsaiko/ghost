@@ -325,7 +325,7 @@ async fn session_test(seconds: u64, args: ServeArgs) -> Result<()> {
         mode: sessions::LaunchMode::Child,
     });
     let session = sessions
-        .ensure(&account, "desktop", None)
+        .ensure(&account, "desktop", None, false)
         .await
         .map_err(|e| anyhow::anyhow!("session start failed ({}): {}", e.code, e.message))?;
     let expiry = sessions::now_unix() + token::TOKEN_LIFETIME_SECS;

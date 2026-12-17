@@ -476,6 +476,10 @@ pub async fn answer(
 pub struct OpenRequest {
     #[serde(default)]
     session_type: String,
+    /// The user agreed to log out their session under another protocol
+    /// (SessionOpen.log_out_other, gdp-spec.md §4.6).
+    #[serde(default)]
+    log_out_other: bool,
 }
 
 pub async fn open(
@@ -490,7 +494,7 @@ pub async fn open(
     }
     let Some(flow) = own_flow(&state, &id, &user).await else { return gone() };
     let mut flow = flow.lock().await;
-    let open = SessionOpen { session_type: req.session_type };
+    let open = SessionOpen { session_type: req.session_type, log_out_other: req.log_out_other };
     if let Err(e) = flow.host.open(open).await {
         warn!(error = %e, "portal: the host's login stream failed");
         return error(LobbyErrorCode::LobbyErrorSessionStartFailed, "The login failed.");
@@ -528,7 +532,7 @@ async fn advance(state: &WebState, id: &str, flow: &mut Flow, headers: &HeaderMa
             "flow": id,
             "types": list.available_types.iter().map(|t| json!({"id": t.id, "name": t.name})).collect::<Vec<_>>(),
             "default_type": list.default_type,
-            "running": list.sessions.iter().map(|s| json!({"session_type": s.session_type})).collect::<Vec<_>>(),
+            "running": list.sessions.iter().map(|s| json!({"session_type": s.session_type, "other_protocol": s.other_protocol})).collect::<Vec<_>>(),
         }))
         .into_response(),
         Step::Redirect(redirect) => {

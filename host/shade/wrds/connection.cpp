@@ -185,6 +185,10 @@ void Connection::fill_common(T& s, unsigned groups) const
         copy(s.ClientAddress, request_.client_address);
         // AF_INET6 or AF_INET, without winsock's headers.
         s.ClientAddressFamily = request_.client_address.find(L':') != std::wstring::npos ? 23 : 2;
+        // What marks the session as GDP's (WTSClientProductId), connected or
+        // not, until another client connects it: an RDP client's is 1, the
+        // console's 0.
+        s.ClientProductId = kGdpClientProductId;
     }
 
     if (groups & kGroupTimeZone) {
@@ -415,6 +419,12 @@ HRESULT Connection::SessionArbitrationEnumeration(HANDLE_PTR token, BOOL single_
 {
     (void)token;
     (void)session_ids;
+    // TermService's own arbitration reconnects a session GDP connected
+    // before, but never one RDP or the console did: it signs the user in to
+    // a second session instead, which is why shade.exe offers to log those
+    // out (gdp-spec.md §4.6), as Horizon does. Naming the session here isn't
+    // possible: TermService passes no array and *count 0, and answering a
+    // count crashes it.
     trace(L"SessionArbitrationEnumeration: single session per user %d, %lu slots; default arbitration",
           single_session, count ? *count : 0);
     return E_NOTIMPL;

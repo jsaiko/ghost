@@ -58,6 +58,11 @@ namespace wrds {
 constexpr wchar_t kPipeName[] = WRDS_PIPE_NAME;
 constexpr uint32_t kMaxFrame = 64 * 1024;
 
+// The client product id ghost-wrds gives its sessions (WTSClientProductId),
+// which tells shade.exe a session is GDP's even while it's disconnected:
+// "GD". service/src/launch.rs has the same.
+constexpr USHORT kGdpClientProductId = 0x4744;
+
 enum MsgType : uint8_t {
     kConnect = 1,
     kDisconnect = 2,

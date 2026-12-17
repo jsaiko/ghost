@@ -122,9 +122,29 @@ impl Lobby {
         }
 
         // §4.6: the user's session, if running, and what can be started.
-        let running = self.sessions.find(&account.sid);
-        let list = SessionList {
-            sessions: running
+        // Their Windows session under another protocol (the console, RDP,
+        // Horizon) can only be logged out for a new one, which SessionOpen
+        // does if they agree: listed as such, for the client to ask them.
+        let sessions = match self.sessions.other_protocol_session(&account) {
+            Some(other) => {
+                tracing::info!(
+                    "{peer}: {}'s Windows session {} is open on {}; offering to log it out",
+                    account.name,
+                    other.id,
+                    other.protocol
+                );
+                vec![SessionInfo {
+                    session_id: format!("windows-{}", other.id),
+                    started_at_unix: other.logon_unix,
+                    last_active_unix: other.logon_unix,
+                    session_type: DESKTOP_TYPE.into(),
+                    viewer_attached: false,
+                    other_protocol: other.protocol.into(),
+                }]
+            }
+            None => self
+                .sessions
+                .find(&account.sid)
                 .iter()
                 .map(|s| SessionInfo {
                     session_id: s.id.clone(),
@@ -132,35 +152,41 @@ impl Lobby {
                     last_active_unix: s.last_active_unix.load(Ordering::SeqCst),
                     session_type: s.session_type.clone(),
                     viewer_attached: s.viewer_attached.load(Ordering::SeqCst),
+                    other_protocol: String::new(),
                 })
                 .collect(),
+        };
+        let list = SessionList {
+            sessions,
             available_types: vec![SessionType { id: DESKTOP_TYPE.into(), name: DESKTOP_NAME.into() }],
             default_type: DESKTOP_TYPE.into(),
         };
         send(tx, Msg::SessionList(list)).await?;
 
-        let session_type = match recv(rx, MAX_FRAME).await? {
-            Msg::SessionOpen(open) if open.session_type.is_empty() => DESKTOP_TYPE.to_string(),
-            Msg::SessionOpen(open) if open.session_type == DESKTOP_TYPE => open.session_type,
-            Msg::SessionOpen(open) => {
+        let open = match recv(rx, MAX_FRAME).await? {
+            Msg::SessionOpen(open) => open,
+            _ => return Err(Fail::silent(LobbyErrorCode::LobbyErrorMalformedFrame)),
+        };
+        let session_type = match open.session_type.as_str() {
+            "" | DESKTOP_TYPE => DESKTOP_TYPE.to_string(),
+            other => {
                 return Err(Fail::new(
                     LobbyErrorCode::LobbyErrorUnknownSessionType,
-                    format!("unknown session type {:?}", open.session_type),
+                    format!("unknown session type {other:?}"),
                 ))
             }
-            _ => return Err(Fail::silent(LobbyErrorCode::LobbyErrorMalformedFrame)),
         };
 
         // The password stays only until the session is up: signing the
         // user in to Windows, if they have no session there, takes it.
         let credentials = Credentials { password, client_address: client_ip };
-        let started = self.sessions.ensure(&account, &session_type, Some(&credentials)).await;
+        let started = self.sessions.ensure(&account, &session_type, Some(&credentials), open.log_out_other).await;
         drop(credentials);
         let session = started.map_err(|e| {
-            let code = if e.code == crate::sessions::HOST_FULL {
-                LobbyErrorCode::LobbyErrorHostFull
-            } else {
-                LobbyErrorCode::LobbyErrorSessionStartFailed
+            let code = match e.code {
+                crate::sessions::HOST_FULL => LobbyErrorCode::LobbyErrorHostFull,
+                crate::sessions::OTHER_PROTOCOL_SESSION => LobbyErrorCode::LobbyErrorOtherProtocolSession,
+                _ => LobbyErrorCode::LobbyErrorSessionStartFailed,
             };
             Fail::new(code, e.message)
         })?;
