@@ -28,6 +28,8 @@
 
 namespace wrds {
 
+class InputDevices;
+
 // What shade.exe asks for: whose session, at what size, from where.
 struct ClientRequest {
     std::wstring user;
@@ -149,6 +151,11 @@ private:
     HANDLE closed_;
     // Whether LogonNotify came: until then a LogonUI error ends the sign-in.
     std::atomic<bool> logged_on_{false};
+    // The session TermService created for this connection (NotifySessionId).
+    static constexpr unsigned long kNoSession = ~0ul;
+    std::atomic<unsigned long> session_id_{kNoSession};
+    // Its keyboard and mouse, from GetInputHandles on.
+    std::unique_ptr<InputDevices> input_;
     // The session's ghost-idd device (OnDriverLoad), and the size it should
     // be: CONNECT's, then each SIZE's. Both under idd_mutex_.
     std::mutex idd_mutex_;

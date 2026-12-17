@@ -279,7 +279,7 @@ pub async fn serve(args: ServeArgs, mode: Mode, stop: impl Future<Output = ()>) 
                 args.session_port_range().0,
                 args.session_port_range().1
             );
-            (sessions::LaunchMode::AsUser { log_dir }, None)
+            (sessions::LaunchMode::InSession { log_dir }, None)
         }
     };
     let lobby = Arc::new(lobby::Lobby {

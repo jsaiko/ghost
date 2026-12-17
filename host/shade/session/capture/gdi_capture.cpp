@@ -37,6 +37,7 @@ void GdiCaptureSource::release() {
 
 bool GdiCaptureSource::open(std::string *error) {
 	release();
+	attach_to_input_desktop();
 	HMONITOR primary = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
 	MONITORINFO mi{sizeof mi};
 	if (!GetMonitorInfoW(primary, &mi)) {
@@ -86,7 +87,12 @@ FrameSource::Status GdiCaptureSource::capture(int timeout_ms, CaptureResult *res
 		return Status::kLost; // the monitor changed mode or position
 	}
 	if (!BitBlt(mem_dc_, 0, 0, width_, height_, screen_dc_, rect_.left, rect_.top, SRCCOPY | CAPTUREBLT)) {
-		// Fails while the secure desktop is up: nothing to show until it goes.
+		// Fails while another desktop has input: reopened on it, when this
+		// process may (it runs as SYSTEM); nothing to show until it goes
+		// otherwise.
+		if (input_desktop_changed()) {
+			return Status::kLost;
+		}
 		cursor_poller_.poll(POINT{rect_.left, rect_.top}, &cursor_, result);
 		return result->cursor_moved || result->cursor_shape_changed ? Status::kOk : Status::kTimeout;
 	}

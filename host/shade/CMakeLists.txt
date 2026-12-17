@@ -79,6 +79,7 @@ add_library(ghost-wrds SHARED
   wrds/dllmain.cpp
   wrds/config.cpp
   wrds/connection.cpp
+  wrds/input_devices.cpp
   wrds/license.cpp
   wrds/pipe_link.cpp
   wrds/protocol_manager.cpp
@@ -90,7 +91,7 @@ target_compile_definitions(ghost-wrds PRIVATE
 )
 target_compile_options(ghost-wrds PRIVATE /W4 /permissive- /utf-8)
 set_property(TARGET ghost-wrds PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-target_link_libraries(ghost-wrds PRIVATE ole32 advapi32 bcrypt)
+target_link_libraries(ghost-wrds PRIVATE ole32 advapi32 bcrypt cfgmgr32 swdevice)
 
 # The provider against a stand-in for TermService (tests/wrds_test.cpp),
 # built from the same sources with a test pipe of its own.
@@ -98,6 +99,7 @@ add_executable(wrds_test
   tests/wrds_test.cpp
   wrds/config.cpp
   wrds/connection.cpp
+  wrds/input_devices.cpp
   wrds/license.cpp
   wrds/pipe_link.cpp
   wrds/protocol_manager.cpp
@@ -110,7 +112,7 @@ target_compile_definitions(wrds_test PRIVATE
 target_compile_options(wrds_test PRIVATE /W4 /permissive- /utf-8
   "/FI${CMAKE_CURRENT_SOURCE_DIR}/tests/wrds_test_config.h")
 set_property(TARGET wrds_test PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-target_link_libraries(wrds_test PRIVATE ole32 advapi32 bcrypt crypt32)
+target_link_libraries(wrds_test PRIVATE ole32 advapi32 bcrypt crypt32 cfgmgr32 swdevice)
 add_test(NAME wrds_test COMMAND wrds_test)
 
 # ghost-idd.dll, the display of GDP sessions (idd/driver.cpp, ghost-idd.inf):

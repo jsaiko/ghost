@@ -81,6 +81,9 @@ public:
 private:
 	void run();
 	bool open_source(std::string *error);
+	// Fallen back to GDI, tries Desktop Duplication again: it was only
+	// unavailable for a moment (a desktop switch, a display not there yet).
+	void retry_duplication();
 	void push(PipelineEvent &&ev);
 	void encode_and_push(bool force_keyframe);
 
@@ -92,6 +95,7 @@ private:
 	std::atomic<bool> keyframe_requested_{false};
 	std::atomic<uint32_t> bitrate_bps_{0};
 	uint32_t applied_bitrate_ = 0;
+	int64_t last_duplication_try_us_ = 0;
 
 	// Guarded by mutex_.
 	mutable std::mutex mutex_;

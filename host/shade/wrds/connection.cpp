@@ -13,6 +13,7 @@
 
 #include "../idd/ghost_idd_ioctl.h"
 #include "config.hpp"
+#include "input_devices.hpp"
 #include "license.hpp"
 #include "wrds_log.hpp"
 
@@ -326,6 +327,7 @@ HRESULT Connection::NotifySessionId(WRDS_SESSION_ID* session, HANDLE_PTR session
         return E_POINTER;
     }
     trace(L"NotifySessionId: session %lu", session->SessionId);
+    session_id_ = session->SessionId;
     FrameWriter f(kSessionId);
     f.u32(session->SessionId);
     link_->send(f);
@@ -338,6 +340,32 @@ HRESULT Connection::GetInputHandles(HANDLE_PTR* keyboard, HANDLE_PTR* mouse, HAN
         return E_POINTER;
     }
     *keyboard = *mouse = *beep = 0;
+    // The session's keyboard and mouse (input_devices.hpp), for TermService
+    // to give the session, and their control handles for shade.exe, which
+    // sends the viewer's input through them.
+    unsigned long session = session_id_.load();
+#ifdef WRDS_NO_INPUT_DEVICES
+    session = kNoSession;
+#endif
+    if (!input_ && session != kNoSession) {
+        auto devices = std::make_unique<InputDevices>();
+        std::wstring error;
+        if (devices->create(session, id_, error)) {
+            input_ = std::move(devices);
+        } else {
+            trace(L"GetInputHandles: %s", error.c_str());
+        }
+    }
+    FrameWriter f(kInputDevices);
+    f.u32(input_ ? HandleToULong(input_->keyboard_control()) : 0);
+    f.u32(input_ ? HandleToULong(input_->mouse_control()) : 0);
+    link_->send(f);
+    if (input_) {
+        trace(L"GetInputHandles: session %lu's keyboard and mouse", session);
+        *keyboard = reinterpret_cast<HANDLE_PTR>(input_->keyboard_read());
+        *mouse = reinterpret_cast<HANDLE_PTR>(input_->mouse_read());
+        return S_OK;
+    }
     if (config::input_handles() == 1) {
         trace(L"GetInputHandles: S_OK, no handles");
         return S_OK;

@@ -43,10 +43,10 @@ bool ServiceChannel::read_exact(uint8_t *buf, size_t len) {
 	return true;
 }
 
-bool ServiceChannel::read_init(control::SessionInit *out, std::string *error) {
+bool ServiceChannel::read_frame(control::ServiceToSession *out, std::string *error) {
 	uint8_t prefix[4];
 	if (!read_exact(prefix, 4)) {
-		*error = "the service closed the channel before SessionInit";
+		*error = "the service closed the channel";
 		return false;
 	}
 	uint32_t len = (uint32_t)prefix[0] | (uint32_t)prefix[1] << 8 | (uint32_t)prefix[2] << 16 |
@@ -60,8 +60,20 @@ bool ServiceChannel::read_init(control::SessionInit *out, std::string *error) {
 		*error = "the service closed the channel mid-frame";
 		return false;
 	}
+	if (!out->ParseFromArray(body.data(), (int)len)) {
+		*error = "unreadable frame from the service";
+		return false;
+	}
+	return true;
+}
+
+bool ServiceChannel::read_init(control::SessionInit *out, std::string *error) {
 	control::ServiceToSession msg;
-	if (!msg.ParseFromArray(body.data(), (int)len) || !msg.has_init()) {
+	if (!read_frame(&msg, error)) {
+		*error += " before SessionInit";
+		return false;
+	}
+	if (!msg.has_init()) {
 		*error = "the service's first frame is not a SessionInit";
 		return false;
 	}
@@ -88,15 +100,22 @@ void ServiceChannel::send(const control::SessionToService &msg) {
 	}
 }
 
-void ServiceChannel::watch(std::function<void()> on_closed) {
-	watcher_ = std::thread([this, on_closed = std::move(on_closed)] {
-		// Nothing more is expected from the service; any read returning
-		// means it went away (or broke the protocol, which ends us too).
-		uint8_t buf[256];
-		DWORD got = 0;
-		while (ReadFile(in_, buf, sizeof buf, &got, nullptr) && got > 0) {
+void ServiceChannel::watch(std::function<void(const control::SessionEnd *end)> on_end,
+	std::function<void(const control::SessionInput &input)> on_input) {
+	watcher_ = std::thread([this, on_end = std::move(on_end), on_input = std::move(on_input)] {
+		control::ServiceToSession msg;
+		std::string error;
+		while (read_frame(&msg, &error)) {
+			if (msg.has_end()) {
+				on_end(&msg.end());
+				return;
+			}
+			if (msg.has_input()) {
+				on_input(msg.input());
+			}
 		}
-		on_closed();
+		// The service went away (or broke the protocol, which ends us too).
+		on_end(nullptr);
 	});
 }
 

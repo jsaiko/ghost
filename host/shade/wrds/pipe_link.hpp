@@ -33,6 +33,12 @@
 //     104 FAILED       hresult (u32), text
 //     105 DISCONNECTED the session was disconnected from this connection
 //     106 CLOSED       TermService is done with the connection
+//     107 INPUT_DEVICES keyboard, mouse (u32): the control handles of the
+//                      session's input devices, in TermService's process,
+//                      for shade.exe to duplicate into shade-session, which
+//                      sends input through them (input_devices.hpp); 0 when
+//                      the session has none. Sent from GetInputHandles,
+//                      right after SESSION_ID.
 
 #pragma once
 
@@ -62,6 +68,7 @@ enum MsgType : uint8_t {
     kFailed = 104,
     kDisconnected = 105,
     kClosed = 106,
+    kInputDevices = 107,
 };
 
 // Builds one frame.

@@ -19,6 +19,8 @@ namespace {
 constexpr size_t kMaxQueuedVideo = 4;
 // How long to wait before reopening a source that failed.
 constexpr int kReopenDelayMs = 500;
+// How often a pipeline fallen back to GDI tries Desktop Duplication again.
+constexpr int64_t kDuplicationRetryUs = 2'000'000;
 
 } // namespace
 
@@ -50,6 +52,32 @@ bool VideoPipeline::open_source(std::string *error) {
 	out_rect_ = source_->output_rect();
 	source_name_ = source_->name();
 	return true;
+}
+
+void VideoPipeline::retry_duplication() {
+	if (config_.force_gdi || std::string(source_->name()) != "gdi") {
+		return;
+	}
+	int64_t now = (int64_t)gdp::monotonic_us();
+	if (now - last_duplication_try_us_ < kDuplicationRetryUs) {
+		return;
+	}
+	last_duplication_try_us_ = now;
+	auto dxgi = std::make_unique<DxgiDuplicationSource>();
+	std::string error;
+	if (!dxgi->open(&error)) {
+		SHADE_LOG_DEBUG("Desktop Duplication still unavailable: %s", error.c_str());
+		return;
+	}
+	source_ = std::move(dxgi);
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		out_width_ = source_->width() & ~1;
+		out_height_ = source_->height() & ~1;
+		out_rect_ = source_->output_rect();
+		source_name_ = source_->name();
+	}
+	keyframe_requested_ = true;
 }
 
 bool VideoPipeline::start(const Config &config, std::string *error) {
@@ -220,6 +248,8 @@ void VideoPipeline::run() {
 				push(std::move(ev));
 			}
 		}
+
+		retry_duplication();
 
 		int64_t now = (int64_t)gdp::monotonic_us();
 		int wait_ms = dirty || keyframe_requested_ ? (int)std::max<int64_t>(0, (next_due_us - now) / 1000)

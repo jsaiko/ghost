@@ -5,8 +5,10 @@
 // they change without a TermService restart. Most exist to find out what
 // TermService accepts from a provider with no kernel drivers:
 //
-//   InputHandles   DWORD  what GetInputHandles answers: 0 E_NOTIMPL
-//                         (default), 1 S_OK with no handles
+//   InputHandles   DWORD  what GetInputHandles answers when the session's
+//                         keyboard and mouse can't be made
+//                         (input_devices.hpp): 0 E_NOTIMPL (default), 1
+//                         S_OK with no handles
 //   VideoHandle    DWORD  the same, for GetVideoHandle
 //   IddHardwareId  SZ     the remote-session IDD's hardware ID; empty (the
 //                         default) means the provider offers no

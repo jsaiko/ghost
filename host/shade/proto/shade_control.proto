@@ -14,7 +14,19 @@ package shade.control;
 message ServiceToSession {
   oneof msg {
     SessionInit init = 1;  // first, exactly once
+    SessionEnd end = 2;    // end the session; then the session process exits
+    SessionInput input = 3;  // the session's input devices, now
   }
+}
+
+// The keyboard and mouse ghost-wrds made for the Windows session
+// (wrds/input_devices.hpp), as handles in the session process: the viewer's
+// input goes through them, as an RDP client's does, rather than SendInput.
+// Sent after SessionInit, and again when the Windows session is reconnected
+// (new devices); 0 for none, which leaves SendInput.
+message SessionInput {
+  uint64 keyboard = 1;
+  uint64 mouse = 2;
 }
 
 message SessionInit {
@@ -27,6 +39,19 @@ message SessionInit {
   uint32 port_count = 3;
   // The session type the client asked for, for the logs.
   string session_type = 4;
+  // The account the session is for: the "uid" its tokens are minted for
+  // (the RID of the user's SID) and the name its viewer is shown. The
+  // session process may run as SYSTEM, which is neither.
+  uint32 user_rid = 5;
+  string user_name = 6;
+}
+
+// Ends the session before its viewer asks to: the session process closes
+// the viewer with `code` and exits. Sent when Windows refuses the sign-in
+// the session was started for.
+message SessionEnd {
+  uint32 code = 1;     // a gdp-spec.md §12 code
+  string message = 2;  // for the session's log
 }
 
 message SessionToService {

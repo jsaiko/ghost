@@ -25,12 +25,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rand::RngCore;
+use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
 use crate::auth::Account;
 use crate::framing::{read_frame, write_frame};
 use crate::launch::{self, Killer, Writer};
-use crate::proto::control::{service_to_session, session_to_service, ServiceToSession, SessionInit, SessionToService};
+use crate::proto::control::{
+    service_to_session, session_to_service, ServiceToSession, SessionEnd, SessionInit, SessionInput,
+    SessionToService,
+};
 use crate::wrds;
 
 /// How long a starting session has to say it's ready.
@@ -52,7 +56,7 @@ pub struct Session {
     pub viewer_attached: AtomicBool,
     alive: AtomicBool,
     /// Held open for the session's life; closing it asks the process to end.
-    stdin: Mutex<Option<Writer>>,
+    stdin: tokio::sync::Mutex<Option<Writer>>,
     killer: Killer,
     /// The Windows session it runs in (none under `shade serve`).
     windows_session: Option<u32>,
@@ -60,11 +64,53 @@ pub struct Session {
     /// which keeps their Windows session connected. Dropping it disconnects
     /// that (it stays signed in).
     windows_connection: Mutex<Option<wrds::Held>>,
+    /// Its process, for handing it handles: its Windows session's input
+    /// devices (pass_input_devices).
+    handle_target: Option<launch::HandleTarget>,
 }
 
 impl Session {
+    /// Hands the session process the keyboard and mouse ghost-wrds made for
+    /// its Windows session, which it sends the viewer's input through: the
+    /// session then has a keyboard and mouse as an RDP one has, and Windows
+    /// shows its pointer.
+    async fn pass_input_devices(&self, devices: wrds::InputDevices) {
+        if !devices.any() {
+            return;
+        }
+        let Some(target) = &self.handle_target else {
+            return;
+        };
+        let adopted = wrds::termservice_pid().and_then(|pid| {
+            let copy = |h: u32| if h == 0 { Ok(0) } else { target.adopt(pid, h) };
+            Ok(SessionInput { keyboard: copy(devices.keyboard)?, mouse: copy(devices.mouse)? })
+        });
+        let input = match adopted {
+            Ok(input) => input,
+            Err(e) => {
+                tracing::warn!("session {}: cannot pass it its input devices: {e:#}", self.id);
+                return;
+            }
+        };
+        let msg = ServiceToSession { msg: Some(service_to_session::Msg::Input(input)) };
+        if let Some(stdin) = self.stdin.lock().await.as_mut() {
+            let _ = write_frame(stdin, &msg).await;
+        }
+    }
+
     pub fn alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
+    }
+
+    /// Ends the session: its process closes the viewer with `code` (a
+    /// gdp-spec.md §12 code) and exits, as it does when its channel
+    /// closes, which this does too.
+    async fn end(&self, code: u32, message: String) {
+        let Some(mut stdin) = self.stdin.lock().await.take() else {
+            return; // ending already
+        };
+        let end = ServiceToSession { msg: Some(service_to_session::Msg::End(SessionEnd { code, message })) };
+        let _ = write_frame(&mut stdin, &end).await;
     }
 }
 
@@ -83,17 +129,17 @@ pub struct Credentials {
 
 /// The size of a Windows session ghost-wrds creates, until the client says.
 const NEW_SESSION_SIZE: (u32, u32) = (1920, 1080);
-/// How long after sign-in Windows has to give a new session its user's
-/// token.
-const TOKEN_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a Windows session TermService just created has to take a
+/// process.
+const SPAWN_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Where sessions start.
 pub enum LaunchMode {
     /// Beside this process, as its user (`shade serve`).
     Child,
-    /// In each user's interactive Windows session, as them (the service);
+    /// In each user's Windows session, as SYSTEM (the service; launch.rs);
     /// their logs go to `log_dir`.
-    AsUser { log_dir: PathBuf },
+    InSession { log_dir: PathBuf },
 }
 
 pub struct Config {
@@ -119,10 +165,10 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
-/// Signs the account in to Windows through ghost-wrds.
-async fn sign_in(account: &Account, credentials: &Credentials) -> anyhow::Result<(wrds::Link, u32)> {
+/// What ghost-wrds is asked to sign the account in with.
+fn sign_in_request(account: &Account, credentials: &Credentials) -> wrds::ConnectRequest {
     let (user, domain) = crate::auth::split_name(&account.name);
-    let request = wrds::ConnectRequest {
+    wrds::ConnectRequest {
         user,
         domain: domain.unwrap_or_default(),
         password: credentials.password.clone(),
@@ -130,11 +176,19 @@ async fn sign_in(account: &Account, credentials: &Credentials) -> anyhow::Result
         height: NEW_SESSION_SIZE.1,
         client_name: "ghost".into(),
         client_address: credentials.client_address.clone(),
-    };
+    }
+}
+
+/// Signs the account in to Windows through ghost-wrds -- reconnects their
+/// disconnected session, as a rule -- and returns once it has.
+async fn sign_in(
+    account: &Account,
+    request: &wrds::ConnectRequest,
+) -> anyhow::Result<(wrds::Link, u32, wrds::InputDevices)> {
     tracing::info!("{} has no connected Windows session here; asking TermService for one", account.name);
-    let (link, session_id) = wrds::sign_in(&request).await?;
+    let (link, session_id, devices) = wrds::sign_in(request).await?;
     tracing::info!("{} is signed in to Windows session {session_id}", account.name);
-    Ok((link, session_id))
+    Ok((link, session_id, devices))
 }
 
 fn random_hex(bytes: usize) -> String {
@@ -154,7 +208,7 @@ impl Sessions {
     pub async fn shutdown(&self, grace: Duration) {
         let all: Vec<Arc<Session>> = self.by_sid.lock().unwrap().values().cloned().collect();
         for s in &all {
-            s.stdin.lock().unwrap().take();
+            s.stdin.lock().await.take();
         }
         let deadline = tokio::time::Instant::now() + grace;
         while all.iter().any(|s| s.alive()) && tokio::time::Instant::now() < deadline {
@@ -203,8 +257,8 @@ impl Sessions {
             // to capture otherwise.
             if let (Some(windows_session), Some(credentials)) = (s.windows_session, credentials) {
                 if !launch::session_active(windows_session) {
-                    let (link, reconnected) =
-                        sign_in(account, credentials).await.map_err(|e| StartError {
+                    let (link, reconnected, devices) =
+                        sign_in(account, &sign_in_request(account, credentials)).await.map_err(|e| StartError {
                             code: SESSION_START_FAILED,
                             message: format!("{e:#}"),
                         })?;
@@ -221,6 +275,9 @@ impl Sessions {
                         });
                     }
                     *s.windows_connection.lock().unwrap() = Some(held);
+                    // The new connection's devices: the old ones went with
+                    // the old connection.
+                    s.pass_input_devices(devices).await;
                 }
             }
             return Ok(s);
@@ -242,9 +299,14 @@ impl Sessions {
         let exe = &self.config.session_exe;
         let args = &self.config.session_args;
         let mut windows_connection = None;
+        // While Windows is still signing the user in to the session this
+        // starts in: how that ends.
+        let mut signing_in = None;
+        // Its keyboard and mouse, when ghost-wrds made them.
+        let mut devices = wrds::InputDevices::default();
         let spawned = match &self.config.mode {
             LaunchMode::Child => launch::spawn_child(exe, args).map_err(|e| fail(e.to_string()))?,
-            LaunchMode::AsUser { log_dir } => {
+            LaunchMode::InSession { log_dir } => {
                 let log_path = log_dir.join(format!("session-{id}.log"));
                 let open_log = || {
                     OpenOptions::new()
@@ -253,16 +315,43 @@ impl Sessions {
                         .open(&log_path)
                         .map_err(|e| fail(format!("cannot open {}: {e}", log_path.display())))
                 };
+                let label = |windows_session: u32| format!("Windows session {windows_session} for {}", account.name);
                 match credentials {
                     Some(credentials) if !launch::has_active_session(account) => {
-                        let (link, windows_session) = sign_in(account, credentials).await.map_err(|e| fail(format!("{e:#}")))?;
-                        windows_connection =
-                            Some(link.hold(format!("Windows session {windows_session} for {}", account.name)));
-                        // Signed in, the session may not have the user's
-                        // token for a moment yet.
-                        let deadline = tokio::time::Instant::now() + TOKEN_TIMEOUT;
+                        let request = sign_in_request(account, credentials);
+                        let windows_session = if launch::has_session(account) {
+                            // Their disconnected session, which TermService
+                            // reconnects by way of a session it creates only
+                            // to move the connection out of: only the one
+                            // they're signed in to is worth starting in.
+                            let (link, windows_session, made) =
+                                sign_in(account, &request).await.map_err(|e| fail(format!("{e:#}")))?;
+                            windows_connection = Some(link.hold(label(windows_session)));
+                            devices = made;
+                            windows_session
+                        } else {
+                            // A new session: started in at once, so the
+                            // viewer sees Windows's sign-in screens, as an
+                            // RDP client would, and sized to it from the
+                            // start.
+                            tracing::info!("{} has no Windows session here; asking TermService for one", account.name);
+                            let begun = wrds::begin_sign_in(&request).await.map_err(|e| fail(format!("{e:#}")))?;
+                            let windows_session = begun.session_id;
+                            devices = begun.devices;
+                            windows_connection = Some(if begun.signed_in {
+                                begun.link.hold(label(windows_session))
+                            } else {
+                                let (tx, rx) = oneshot::channel();
+                                signing_in = Some(rx);
+                                begun.link.hold_signing_in(label(windows_session), Some(tx))
+                            });
+                            windows_session
+                        };
+                        // A session TermService just created may not take
+                        // a process for a moment.
+                        let deadline = tokio::time::Instant::now() + SPAWN_TIMEOUT;
                         loop {
-                            match launch::spawn_in_session(exe, args, account, windows_session, open_log()?) {
+                            match launch::spawn_in_session(exe, args, windows_session, open_log()?) {
                                 Ok(s) => break s,
                                 Err(e) if tokio::time::Instant::now() < deadline => {
                                     tracing::debug!("{e:#}; trying again");
@@ -272,7 +361,8 @@ impl Sessions {
                             }
                         }
                     }
-                    _ => launch::spawn_as_user(exe, args, account, open_log()?).map_err(|e| fail(e.to_string()))?,
+                    _ => launch::spawn_in_user_session(exe, args, account, open_log()?)
+                        .map_err(|e| fail(e.to_string()))?,
                 }
             }
         };
@@ -280,6 +370,7 @@ impl Sessions {
         let mut stdout = spawned.stdout;
         let process = spawned.process;
         let killer = process.killer();
+        let handle_target = process.handle_target();
         let pid = process.pid();
 
         let init = ServiceToSession {
@@ -288,6 +379,8 @@ impl Sessions {
                 port_base: self.config.port_base as u32,
                 port_count: self.config.port_count as u32,
                 session_type: session_type.to_string(),
+                user_rid: account.rid,
+                user_name: account.name.clone(),
             })),
         };
         let handshake = async {
@@ -332,10 +425,11 @@ impl Sessions {
             last_active_unix: AtomicI64::new(now),
             viewer_attached: AtomicBool::new(false),
             alive: AtomicBool::new(true),
-            stdin: Mutex::new(Some(stdin)),
+            stdin: tokio::sync::Mutex::new(Some(stdin)),
             killer,
-            windows_session: matches!(self.config.mode, LaunchMode::AsUser { .. }).then_some(spawned.windows_session),
+            windows_session: matches!(self.config.mode, LaunchMode::InSession { .. }).then_some(spawned.windows_session),
             windows_connection: Mutex::new(windows_connection),
+            handle_target,
         });
         self.by_sid.lock().unwrap().insert(account.sid.clone(), session.clone());
         tracing::info!(
@@ -346,6 +440,37 @@ impl Sessions {
             pid,
             spawned.windows_session
         );
+
+        session.pass_input_devices(devices).await;
+
+        // Started at Windows's sign-in screen: end the session if Windows
+        // doesn't sign the user in to it after all.
+        if let Some(signing_in) = signing_in {
+            let s = session.clone();
+            let windows_session = spawned.windows_session;
+            tokio::spawn(async move {
+                let why = match tokio::time::timeout(wrds::SIGN_IN_TIMEOUT, signing_in).await {
+                    Ok(Ok(Ok(id))) if id == windows_session => {
+                        tracing::info!("session {}: {} is signed in to Windows session {id}", s.id, s.account.name);
+                        return;
+                    }
+                    Ok(Ok(Ok(id))) => format!(
+                        "Windows signed {} in to session {id}, not session {windows_session}",
+                        s.account.name
+                    ),
+                    Ok(Ok(Err(e))) => format!("{e:#}"),
+                    // The connection was dropped: the session ended first.
+                    Ok(Err(_)) => return,
+                    Err(_) => format!(
+                        "Windows did not sign {} in within {}s",
+                        s.account.name,
+                        wrds::SIGN_IN_TIMEOUT.as_secs()
+                    ),
+                };
+                tracing::info!("session {}: {why}; ending it", s.id);
+                s.end(SESSION_START_FAILED, why).await;
+            });
+        }
 
         // Follow the session until its process ends.
         let this = self.clone();

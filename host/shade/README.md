@@ -55,11 +55,20 @@ certificate, `shade.log`, and each session's log under `logs`).
 
 As the service, shade serves every account that can sign in here: it
 starts `shade-session` in the user's connected Windows session (console,
-RDP or Horizon), as the user. Someone with no connected session is
+RDP or Horizon). Someone with no connected session is
 signed in to one through `ghost-wrds` -- a new one, or their disconnected
 one -- with the password they gave the lobby, and the service keeps that
 connection while their session runs. A running session whose Windows
 session got disconnected is reconnected the same way when they come back.
+
+`shade-session` runs as SYSTEM in the user's Windows session, as
+Horizon's Blast worker does, and follows its input desktop: the viewer
+sees and drives Windows's sign-in screens, the lock screen, UAC and
+elevated windows. A new Windows session is streamed from the moment
+TermService creates it, so the viewer watches Windows sign them in, as
+an RDP client would; if Windows refuses after all, the viewer is closed
+with `SESSION_START_FAILED`. Reconnecting a disconnected session, the
+viewer is redirected once the user is back in it.
 
 ## ghost-wrds
 
@@ -99,6 +108,17 @@ licensing through `RequestClientLicense` (`wrds/license.hpp`), and no
 credentials in `OnConnected` (`wrds/protocol_manager.cpp`).
 `tests/wrds_test.cpp` runs it against a stand-in for TermService.
 
+Each session gets a keyboard and mouse as an RDP one does, from Windows's
+own `terminpt.sys` (`wrds/input_devices.hpp`): in `GetInputHandles`,
+ghost-wrds creates the software devices `TS_INPT\TS_KBD` and
+`TS_INPT\TS_MOU` for the session, hands TermService their input handles,
+and passes their control handles to shade.exe, which copies them into
+shade-session; the viewer's input goes in through them, as a real
+keyboard's and mouse's. Without them a session has no mouse, and
+Windows hides its pointer. Only TermService may open the devices, so
+this needs no driver of ours. `InputHandles` is what `GetInputHandles`
+answers if they can't be made.
+
 ## ghost-idd
 
 The display of the sessions ghost-wrds creates: a UMDF indirect display
@@ -130,6 +150,10 @@ lays the session out at it, and the frames announce the new size. A
 console or RDP session keeps its own size. `shade-probe -r WxH -R WxH`
 asks for sizes, in the hello and halfway through.
 
+The pointer is a hardware cursor (`IddCxMonitorSetupHardwareCursor`): Windows
+leaves it out of the frames, and the viewer draws it from the shape and
+position shade-session sends, with no second, lagging copy in the picture.
+
 Not yet: encoding from the swap chain here instead of capturing it again.
 
 `shade session-test` starts a session for the account it runs as, as
@@ -156,10 +180,13 @@ What it does now:
 - Keyboard (HID usages to scan codes, so the session's layout applies),
   absolute and relative pointer, buttons, wheel, through `SendInput`.
 - One viewer, take-over, the pending-connection rules of §6.3.
+- The input desktop, followed: under the service (as SYSTEM), sign-in,
+  the lock screen and UAC too.
 
-Not yet: resolution changes, hardware encoders (NVENC, AMF, QSV), audio,
-clipboard, file transfer, FEC, rate adaptation, the secure desktop (UAC,
-lock screen), and the device redirections.
+Not yet: hardware encoders (NVENC, AMF, QSV), audio, clipboard, file
+transfer, FEC, rate adaptation, and the device redirections. Those that
+act as the user (clipboard, files, drives) will need a helper running as
+them beside the SYSTEM `shade-session`.
 
 ## Building
 

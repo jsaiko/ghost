@@ -4,12 +4,22 @@
 #include "session/input/input_injector.hpp"
 
 #include "common/log.hpp"
+#include "common/win_util.hpp"
+
+#include <ntddkbd.h>
+#include <ntddmou.h>
 
 #include <cmath>
+#include <vector>
 
 namespace shade {
 
 namespace {
+
+// terminpt.sys's input IOCTLs (wrds/input_devices.hpp): KEYBOARD_INPUT_DATA
+// and MOUSE_INPUT_DATA records, as a keyboard and a mouse report them.
+constexpr DWORD kIoctlKeyboardInput = 0x388804;
+constexpr DWORD kIoctlMouseInput = 0x388808;
 
 // A key as SendInput takes it: a set-1 scan code, with the E0 prefix as
 // KEYEVENTF_EXTENDEDKEY, or a virtual key for the two keys whose scan
@@ -135,16 +145,144 @@ constexpr uint32_t kBtnMiddle = 0x112;
 constexpr uint32_t kBtnSide = 0x113;
 constexpr uint32_t kBtnExtra = 0x114;
 
-void send(INPUT *inputs, UINT count) {
+void send_input(INPUT *inputs, UINT count) {
+	// Into whichever desktop has input: Winlogon's too, as SYSTEM.
+	attach_to_input_desktop();
 	UINT sent = SendInput(count, inputs, sizeof(INPUT));
 	if (sent != count) {
-		// Expected while the secure desktop is up or an elevated window has
-		// focus; worth knowing, not worth failing over.
+		// Expected, unless this runs as SYSTEM, while the secure desktop is
+		// up or an elevated window has focus; worth knowing, not worth
+		// failing over.
 		SHADE_LOG_DEBUG("SendInput delivered %u of %u events (error %lu)", sent, count, GetLastError());
 	}
 }
 
+// One SendInput key event as a keyboard reports it: set-1 scan codes, E0
+// or E1 prefixed. False for a key no scan code stands for.
+bool to_keyboard_data(const KEYBDINPUT &ki, std::vector<KEYBOARD_INPUT_DATA> *out) {
+	USHORT up = (ki.dwFlags & KEYEVENTF_KEYUP) ? KEY_BREAK : KEY_MAKE;
+	if (!(ki.dwFlags & KEYEVENTF_SCANCODE) && ki.wVk == VK_PAUSE) {
+		// E1 1D 45: Pause's own sequence.
+		out->push_back({0, 0x1d, (USHORT)(up | KEY_E1), 0, 0});
+		out->push_back({0, 0x45, up, 0, 0});
+		return true;
+	}
+	if (!ki.wScan) {
+		return false;
+	}
+	USHORT flags = up;
+	// Num Lock is "extended" only to SendInput's virtual-key path; its scan
+	// code is a plain 45.
+	if ((ki.dwFlags & KEYEVENTF_EXTENDEDKEY) && ki.wVk != VK_NUMLOCK) {
+		flags |= KEY_E0;
+	}
+	out->push_back({0, ki.wScan, flags, 0, 0});
+	return true;
+}
+
+// One SendInput mouse event as a mouse reports it.
+MOUSE_INPUT_DATA to_mouse_data(const MOUSEINPUT &mi) {
+	MOUSE_INPUT_DATA d{};
+	if (mi.dwFlags & MOUSEEVENTF_MOVE) {
+		if (mi.dwFlags & MOUSEEVENTF_ABSOLUTE) {
+			d.Flags = MOUSE_MOVE_ABSOLUTE;
+			if (mi.dwFlags & MOUSEEVENTF_VIRTUALDESK) {
+				d.Flags |= MOUSE_VIRTUAL_DESKTOP;
+			}
+		}
+		d.LastX = mi.dx;
+		d.LastY = mi.dy;
+	}
+	static const struct {
+		DWORD event;
+		USHORT button;
+	} buttons[] = {
+		{MOUSEEVENTF_LEFTDOWN, MOUSE_LEFT_BUTTON_DOWN},
+		{MOUSEEVENTF_LEFTUP, MOUSE_LEFT_BUTTON_UP},
+		{MOUSEEVENTF_RIGHTDOWN, MOUSE_RIGHT_BUTTON_DOWN},
+		{MOUSEEVENTF_RIGHTUP, MOUSE_RIGHT_BUTTON_UP},
+		{MOUSEEVENTF_MIDDLEDOWN, MOUSE_MIDDLE_BUTTON_DOWN},
+		{MOUSEEVENTF_MIDDLEUP, MOUSE_MIDDLE_BUTTON_UP},
+	};
+	for (const auto &b : buttons) {
+		if (mi.dwFlags & b.event) {
+			d.ButtonFlags |= b.button;
+		}
+	}
+	if (mi.dwFlags & MOUSEEVENTF_XDOWN) {
+		d.ButtonFlags |= mi.mouseData == XBUTTON1 ? MOUSE_BUTTON_4_DOWN : MOUSE_BUTTON_5_DOWN;
+	}
+	if (mi.dwFlags & MOUSEEVENTF_XUP) {
+		d.ButtonFlags |= mi.mouseData == XBUTTON1 ? MOUSE_BUTTON_4_UP : MOUSE_BUTTON_5_UP;
+	}
+	if (mi.dwFlags & (MOUSEEVENTF_WHEEL | MOUSEEVENTF_HWHEEL)) {
+		d.ButtonFlags |= (mi.dwFlags & MOUSEEVENTF_WHEEL) ? MOUSE_WHEEL : MOUSE_HWHEEL;
+		d.ButtonData = (USHORT)(SHORT)(LONG)mi.mouseData;
+	}
+	return d;
+}
+
 } // namespace
+
+InputInjector::~InputInjector() {
+	set_devices(nullptr, nullptr);
+}
+
+void InputInjector::set_devices(HANDLE keyboard, HANDLE mouse) {
+	std::lock_guard<std::mutex> lock(devices_mutex_);
+	for (HANDLE old : {keyboard_, mouse_}) {
+		if (old) {
+			CloseHandle(old);
+		}
+	}
+	keyboard_ = keyboard;
+	mouse_ = mouse;
+	if (keyboard || mouse) {
+		SHADE_LOG_INFO("input goes through the session's own%s%s", keyboard ? " keyboard" : "",
+			mouse ? (keyboard ? " and mouse" : " mouse") : "");
+	}
+}
+
+void InputInjector::send(INPUT *inputs, UINT count) {
+	{
+		std::lock_guard<std::mutex> lock(devices_mutex_);
+		if (send_to_devices(inputs, count)) {
+			return;
+		}
+	}
+	send_input(inputs, count);
+}
+
+bool InputInjector::send_to_devices(INPUT *inputs, UINT count) {
+	std::vector<KEYBOARD_INPUT_DATA> keys;
+	std::vector<MOUSE_INPUT_DATA> moves;
+	for (UINT i = 0; i < count; ++i) {
+		if (inputs[i].type == INPUT_KEYBOARD) {
+			if (!keyboard_ || !to_keyboard_data(inputs[i].ki, &keys)) {
+				return false;
+			}
+		} else if (inputs[i].type == INPUT_MOUSE) {
+			if (!mouse_) {
+				return false;
+			}
+			moves.push_back(to_mouse_data(inputs[i].mi));
+		} else {
+			return false;
+		}
+	}
+	DWORD returned = 0;
+	if (!keys.empty() && !DeviceIoControl(keyboard_, kIoctlKeyboardInput, keys.data(),
+							 (DWORD)(keys.size() * sizeof keys[0]), nullptr, 0, &returned, nullptr)) {
+		SHADE_LOG_DEBUG("the keyboard device refused input (error %lu)", GetLastError());
+		return false;
+	}
+	if (!moves.empty() && !DeviceIoControl(mouse_, kIoctlMouseInput, moves.data(),
+							  (DWORD)(moves.size() * sizeof moves[0]), nullptr, 0, &returned, nullptr)) {
+		SHADE_LOG_DEBUG("the mouse device refused input (error %lu)", GetLastError());
+		return false;
+	}
+	return true;
+}
 
 void InputInjector::key(uint32_t hid_usage, bool pressed) {
 	KeyCode code = lookup(hid_usage);

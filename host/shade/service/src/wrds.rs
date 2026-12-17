@@ -19,6 +19,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+use tokio::sync::oneshot;
 use windows_service::service::ServiceAccess;
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_SUCCESS};
@@ -239,6 +240,23 @@ pub enum Event {
     Failed { hresult: u32, text: String },
     Disconnected,
     Closed,
+    /// The session's keyboard and mouse (INPUT_DEVICES), right after
+    /// SessionId.
+    InputDevices(InputDevices),
+}
+
+/// The control handles of a session's keyboard and mouse, in TermService's
+/// process (wrds/input_devices.hpp): input goes through them. 0 for none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InputDevices {
+    pub keyboard: u32,
+    pub mouse: u32,
+}
+
+impl InputDevices {
+    pub fn any(&self) -> bool {
+        self.keyboard != 0 || self.mouse != 0
+    }
 }
 
 /// One connection to TermService through the provider, for as long as it's
@@ -253,7 +271,7 @@ fn put_str(body: &mut Vec<u8>, s: &str) {
 }
 
 /// TermService's process, which must be the pipe's server.
-fn termservice_pid() -> Result<u32> {
+pub fn termservice_pid() -> Result<u32> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
     let service = manager.open_service("TermService", ServiceAccess::QUERY_STATUS)?;
     service.query_status()?.process_id.ok_or_else(|| anyhow!("TermService is not running"))
@@ -356,6 +374,7 @@ impl Link {
             104 => Event::Failed { hresult: f.u32()?, text: f.str()? },
             105 => Event::Disconnected,
             106 => Event::Closed,
+            107 => Event::InputDevices(InputDevices { keyboard: f.u32()?, mouse: f.u32()? }),
             t => Event::Trace(format!("(unknown event type {t})")),
         }))
     }
@@ -377,24 +396,44 @@ impl Link {
 
     /// Keeps the connection open, following it, until the Held is dropped
     /// (which disconnects the session) or TermService closes it.
-    pub fn hold(mut self, label: String) -> Held {
+    pub fn hold(self, label: String) -> Held {
+        self.hold_signing_in(label, None)
+    }
+
+    /// As hold, for a connection whose user Windows is still signing in
+    /// (begin_sign_in): `signed_in` gets the session they're signed in to,
+    /// or why they won't be.
+    pub fn hold_signing_in(mut self, label: String, signed_in: Option<oneshot::Sender<Result<u32>>>) -> Held {
         let (commands, mut received) = tokio::sync::mpsc::unbounded_channel::<Command>();
         tokio::spawn(async move {
+            let mut signed_in = signed_in;
+            let mut report = |outcome: Result<u32>| {
+                if let Some(tx) = signed_in.take() {
+                    let _ = tx.send(outcome);
+                }
+            };
             loop {
                 tokio::select! {
                     event = self.next_event() => match event {
                         Ok(Some(Event::Trace(text))) => tracing::debug!("{label}: {text}"),
+                        Ok(Some(Event::LoggedOn { session_id, .. })) => report(Ok(session_id)),
+                        // Reconnecting someone after all, TermService moves
+                        // the connection to their old session: only Closed
+                        // is the end (as in sign_in).
                         Ok(Some(Event::Disconnected)) => tracing::info!("{label}: TermService disconnected the session"),
                         Ok(Some(Event::Failed { hresult, text })) => {
-                            tracing::info!("{label}: failed: 0x{hresult:08x} {text}")
+                            tracing::info!("{label}: failed: 0x{hresult:08x} {text}");
+                            report(Err(anyhow!("Windows refused the session: {text} (0x{hresult:08x})")));
                         }
                         Ok(Some(Event::Closed)) | Ok(None) => {
                             tracing::info!("{label}: TermService closed the connection");
+                            report(Err(anyhow!("Windows closed the connection before signing the user in")));
                             break;
                         }
-                        Ok(Some(_)) => {}
+                        Ok(Some(Event::SessionId(_))) | Ok(Some(Event::InputDevices(_))) => {}
                         Err(e) => {
                             tracing::info!("{label}: {e:#}");
+                            report(Err(e));
                             break;
                         }
                     },
@@ -437,19 +476,22 @@ impl Held {
 
 /// How long TermService has to sign a user in: a first sign-in creates
 /// their profile, which takes a while.
-const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(180);
+pub const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Asks TermService, through the provider, to sign the user in: to a new
 /// Windows session, or their disconnected one. The connection, which keeps
-/// the session connected for as long as it's open, and the session's id.
-pub async fn sign_in(request: &ConnectRequest) -> Result<(Link, u32)> {
+/// the session connected for as long as it's open, the session's id, and
+/// its input devices.
+pub async fn sign_in(request: &ConnectRequest) -> Result<(Link, u32, InputDevices)> {
     let mut link = Link::connect(request).await?;
+    let mut devices = InputDevices::default();
     let wait = async {
         loop {
             match link.next_event().await? {
                 Some(Event::LoggedOn { session_id, .. }) => return Ok(session_id),
                 Some(Event::Trace(text)) => tracing::debug!("signing in {}: {text}", request.user),
                 Some(Event::SessionId(id)) => tracing::info!("signing in {}: TermService created session {id}", request.user),
+                Some(Event::InputDevices(d)) => devices = d,
                 // Before sign-in, a failure is the end: Windows refused (a
                 // logon error ghost-wrds passed on, "access is denied" and
                 // the like). Dropping the link disconnects what's left.
@@ -469,7 +511,70 @@ pub async fn sign_in(request: &ConnectRequest) -> Result<(Link, u32)> {
     let session_id = tokio::time::timeout(SIGN_IN_TIMEOUT, wait)
         .await
         .map_err(|_| anyhow!("Windows did not sign {} in within {}s", request.user, SIGN_IN_TIMEOUT.as_secs()))??;
-    Ok((link, session_id))
+    Ok((link, session_id, devices))
+}
+
+/// How long TermService has to create the session a sign-in starts with.
+const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long after that ghost-wrds has to make its keyboard and mouse.
+const DEVICES_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Where begin_sign_in got to.
+pub struct Begun {
+    pub link: Link,
+    /// The session TermService created for the connection.
+    pub session_id: u32,
+    /// Whether the user is signed in to it already.
+    pub signed_in: bool,
+    /// Its keyboard and mouse.
+    pub devices: InputDevices,
+}
+
+/// Asks TermService, through the provider, to sign the user in, as sign_in
+/// does, but returns as soon as it has created a session for them, and
+/// ghost-wrds its keyboard and mouse: while Windows shows its sign-in
+/// screen there, before the user is signed in. hold_signing_in follows the
+/// rest. For a user with no disconnected session: reconnecting one,
+/// TermService creates a session only to move the connection out of it.
+pub async fn begin_sign_in(request: &ConnectRequest) -> Result<Begun> {
+    let mut link = Link::connect(request).await?;
+    let mut created = None;
+    let mut devices = InputDevices::default();
+    let wait = async {
+        loop {
+            match link.next_event().await? {
+                Some(Event::SessionId(id)) => {
+                    tracing::info!("signing in {}: TermService created session {id}", request.user);
+                    created = Some(id);
+                }
+                // GetInputHandles, right after NotifySessionId.
+                Some(Event::InputDevices(d)) => {
+                    devices = d;
+                    if let Some(id) = created {
+                        return Ok((id, false));
+                    }
+                }
+                Some(Event::LoggedOn { session_id, .. }) => return Ok((session_id, true)),
+                Some(Event::Trace(text)) => tracing::debug!("signing in {}: {text}", request.user),
+                Some(Event::Failed { hresult, text }) => {
+                    bail!("Windows refused the session: {text} (0x{hresult:08x})")
+                }
+                Some(Event::Disconnected) => {}
+                Some(Event::Closed) | None => {
+                    bail!("Windows closed the connection before creating a session for {}", request.user)
+                }
+            }
+        }
+    };
+    let deadline = SESSION_TIMEOUT + DEVICES_TIMEOUT;
+    let outcome = tokio::time::timeout(deadline, wait).await;
+    let (session_id, signed_in) = match outcome {
+        Ok(result) => result?,
+        // A session, but no word of its devices: an older ghost-wrds.
+        Err(_) if created.is_some() => (created.unwrap(), false),
+        Err(_) => bail!("Windows did not create a session for {} within {}s", request.user, deadline.as_secs()),
+    };
+    Ok(Begun { link, session_id, signed_in, devices })
 }
 
 // --- shade wrds test ---
@@ -544,6 +649,7 @@ pub async fn test(name: &str, width: u32, height: u32) -> Result<()> {
                 }
                 Some(Event::Failed { hresult, text }) => println!("failed: 0x{hresult:08x} {text}"),
                 Some(Event::Disconnected) => println!("TermService disconnected the session"),
+                Some(Event::InputDevices(d)) => println!("the session's keyboard and mouse: {d:?}"),
                 Some(Event::Closed) => {
                     println!("TermService closed the connection");
                     break;

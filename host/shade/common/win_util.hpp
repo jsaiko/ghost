@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 // Small Win32 helpers every shade process uses: UTF-8 <-> UTF-16, error
-// text, and the names a session reports about itself.
+// text, the names a session reports about itself, and its input desktop.
 #pragma once
 
 #include <cstdint>
@@ -21,5 +21,15 @@ std::string hresult_text(long hr);
 // This process's account name (no domain) and the machine's NetBIOS name.
 std::string current_user_name();
 std::string computer_name();
+
+// Attaches the calling thread to the desktop that has input now -- Default,
+// or Winlogon while sign-in, the lock screen or UAC is up -- unless it is
+// on it already: capture and SendInput reach only their thread's desktop.
+// Winlogon is open to SYSTEM alone, and the thread must own no windows or
+// hooks. False if the input desktop can't be opened or attached to.
+bool attach_to_input_desktop();
+// Whether the input desktop is one the calling thread could attach to but
+// isn't on.
+bool input_desktop_changed();
 
 } // namespace shade

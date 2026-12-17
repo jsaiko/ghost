@@ -27,6 +27,11 @@ bool DxgiDuplicationSource::open(std::string *error) {
 	context_.Reset();
 	device_.Reset();
 
+	// Duplication captures only the input desktop, and only from a thread
+	// on it: Winlogon (sign-in, the lock screen, UAC) as well as Default
+	// when this runs as SYSTEM, Default alone otherwise.
+	attach_to_input_desktop();
+
 	ComPtr<IDXGIFactory1> factory;
 	HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
 	if (FAILED(hr)) {

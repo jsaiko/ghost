@@ -597,6 +597,9 @@ int main()
     std::vector<uint8_t> body;
     CHECK(next_event(pipe, body) == wrds::kSessionId);
     CHECK(body.size() == 5 && u32_at(body, 1) == 7);
+    // No input devices in the test (wrds_test_config.h).
+    CHECK(next_event(pipe, body) == wrds::kInputDevices);
+    CHECK(body.size() == 9 && u32_at(body, 1) == 0 && u32_at(body, 5) == 0);
     CHECK(next_event(pipe, body) == wrds::kLoggedOn);
     CHECK(body.size() >= 5 && u32_at(body, 1) == 7);
 
@@ -623,6 +626,7 @@ int main()
     }
     CHECK(write_frame(pipe, req));
     CHECK(next_event(pipe, body) == wrds::kSessionId);
+    CHECK(next_event(pipe, body) == wrds::kInputDevices);
     CHECK(next_event(pipe, body) == wrds::kLoggedOn);
     CloseHandle(pipe);
     CHECK(WaitForSingleObject(callback->done, 10000) == WAIT_OBJECT_0);

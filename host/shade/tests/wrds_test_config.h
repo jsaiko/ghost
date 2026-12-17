@@ -10,3 +10,7 @@
 
 #define WRDS_PIPE_NAME L"\\\\.\\pipe\\ghost-wrds-test"
 #define WRDS_PIPE_SDDL L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;FRFW;;;OW)"
+
+// No real input devices: they would be PnP devices on the machine running
+// the test, and TermService's alone to open. GetInputHandles reports none.
+#define WRDS_NO_INPUT_DEVICES 1

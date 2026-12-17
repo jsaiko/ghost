@@ -76,4 +76,58 @@ std::string computer_name() {
 	return GetComputerNameW(name, &len) ? to_utf8(std::wstring(name, len)) : std::string();
 }
 
+namespace {
+
+std::wstring desktop_name(HDESK desk) {
+	wchar_t name[256];
+	DWORD len = 0;
+	if (!GetUserObjectInformationW(desk, UOI_NAME, name, sizeof name, &len)) {
+		return {};
+	}
+	return name;
+}
+
+// The desktop attach_to_input_desktop last attached this thread to, which
+// it opened and closes once the thread has moved on.
+thread_local HDESK t_attached = nullptr;
+
+// Whether the calling thread is on `desk`.
+bool on_desktop(HDESK desk) {
+	HDESK current = GetThreadDesktop(GetCurrentThreadId());
+	std::wstring name = desktop_name(desk);
+	return current && !name.empty() && desktop_name(current) == name;
+}
+
+} // namespace
+
+bool input_desktop_changed() {
+	HDESK input = OpenInputDesktop(0, FALSE, GENERIC_ALL);
+	if (!input) {
+		return false;
+	}
+	bool changed = !on_desktop(input);
+	CloseDesktop(input);
+	return changed;
+}
+
+bool attach_to_input_desktop() {
+	HDESK input = OpenInputDesktop(0, FALSE, GENERIC_ALL);
+	if (!input) {
+		return false;
+	}
+	if (on_desktop(input)) {
+		CloseDesktop(input);
+		return true;
+	}
+	if (!SetThreadDesktop(input)) {
+		CloseDesktop(input);
+		return false;
+	}
+	if (t_attached) {
+		CloseDesktop(t_attached);
+	}
+	t_attached = input;
+	return true;
+}
+
 } // namespace shade

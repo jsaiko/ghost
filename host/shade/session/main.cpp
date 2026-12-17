@@ -42,38 +42,13 @@
 namespace {
 
 std::atomic<bool> g_stop{false};
+// What the viewer is closed with when this ends: SESSION_ENDED, or the code
+// of the service's SessionEnd.
+std::atomic<uint64_t> g_end_code{(uint64_t)gdp::ErrorCode::kSessionEnded};
 
 BOOL WINAPI on_console_ctrl(DWORD) {
 	g_stop = true;
 	return TRUE;
-}
-
-// A Windows session with no mouse -- one ghost-wrds signed in, which gives
-// TermService no mouse device -- hides the pointer altogether: there is no
-// cursor for GetCursorInfo or Desktop Duplication to report, though
-// injected input still moves it. Windows shows it when Mouse Keys is on,
-// so this turns that on, for this Windows session only (not saved to the
-// user's profile). Returns the settings to put back, if it changed them.
-std::optional<MOUSEKEYS> show_pointer_without_mouse() {
-	if (GetSystemMetrics(SM_MOUSEPRESENT)) {
-		return std::nullopt;
-	}
-	MOUSEKEYS old{sizeof old};
-	if (!SystemParametersInfoW(SPI_GETMOUSEKEYS, sizeof old, &old, 0)) {
-		SHADE_LOG_ERROR("cannot read the Mouse Keys settings: %lu", GetLastError());
-		return std::nullopt;
-	}
-	if (old.dwFlags & MKF_MOUSEKEYSON) {
-		return std::nullopt;
-	}
-	MOUSEKEYS mk = old;
-	mk.dwFlags = (mk.dwFlags | MKF_MOUSEKEYSON | MKF_AVAILABLE) & ~MKF_INDICATOR;
-	if (!SystemParametersInfoW(SPI_SETMOUSEKEYS, sizeof mk, &mk, 0)) {
-		SHADE_LOG_ERROR("cannot turn on Mouse Keys: %lu", GetLastError());
-		return std::nullopt;
-	}
-	SHADE_LOG_INFO("this Windows session has no mouse; turned on Mouse Keys to show the pointer");
-	return old;
 }
 
 void usage() {
@@ -181,7 +156,9 @@ int main(int argc, char **argv) {
 			SHADE_LOG_ERROR("%s", error.c_str());
 			return 1;
 		}
-		std::optional<uint32_t> rid = shade::current_user_rid();
+		// The account it's for, which as SYSTEM it doesn't run as.
+		std::optional<uint32_t> rid =
+			init.user_rid() ? std::optional<uint32_t>(init.user_rid()) : shade::current_user_rid();
 		if (init.session_secret().size() != 32 || !rid || init.port_count() == 0 ||
 			init.port_base() + init.port_count() > 65536) {
 			return fail(gdp::ErrorCode::kSessionStartFailed, "unusable SessionInit from the service");
@@ -233,7 +210,7 @@ int main(int argc, char **argv) {
 				   CRYPTO_memcmp(presented.data(), token.data(), token.size()) == 0;
 		};
 	}
-	sc.host_user = shade::current_user_name();
+	sc.host_user = !init.user_name().empty() ? init.user_name() : shade::current_user_name();
 	sc.host_name = shade::computer_name();
 	sc.bitrate_ceiling_bps = pc.bitrate_bps;
 
@@ -341,16 +318,23 @@ int main(int argc, char **argv) {
 		msg.mutable_ready()->set_port((uint32_t)port);
 		msg.mutable_ready()->set_cert_sha256(cert.sha256);
 		service->send(msg);
-		service->watch([] {
-			SHADE_LOG_INFO("shade.exe closed the channel; ending");
+		service->watch([](const shade::control::SessionEnd *end) {
+			if (end) {
+				SHADE_LOG_INFO("shade.exe ended the session: %s", end->message().c_str());
+				g_end_code = end->code();
+			} else {
+				SHADE_LOG_INFO("shade.exe closed the channel; ending");
+			}
 			g_stop = true;
+		},
+		[&injector](const shade::control::SessionInput &input) {
+			injector.set_devices((HANDLE)(uintptr_t)input.keyboard(), (HANDLE)(uintptr_t)input.mouse());
 		});
 	} else {
 		fprintf(stderr, "\nconnect with:\n  spectre -h %s -p %d -P %s -t <token>\n\n", sc.host_name.c_str(), port,
 			cert.sha256.c_str());
 	}
 
-	std::optional<MOUSEKEYS> mouse_keys = show_pointer_without_mouse();
 	shade::CursorImage last_shape;
 	bool cursor_hidden = false;
 	while (!g_stop) {
@@ -384,13 +368,10 @@ int main(int argc, char **argv) {
 	}
 
 	SHADE_LOG_INFO("stopping");
-	server.close_viewer((uint64_t)gdp::ErrorCode::kSessionEnded);
+	server.close_viewer(g_end_code);
 	server.poll();
 	pipeline.stop();
 	injector.release_all();
-	if (mouse_keys) {
-		SystemParametersInfoW(SPI_SETMOUSEKEYS, sizeof *mouse_keys, &*mouse_keys, 0);
-	}
 	cert.remove_files();
 	timeEndPeriod(1);
 	return 0;

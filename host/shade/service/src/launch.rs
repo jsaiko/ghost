@@ -3,10 +3,12 @@
 
 //! Starting shade-session. As a plain child of this process (`shade
 //! serve`, for development), or -- as the service, running as LocalSystem
-//! -- inside the signed-in user's own Windows session, as that user:
-//! the session's token from WTSQueryUserToken, their environment, and the
-//! interactive desktop, so that what it captures and injects into is
-//! theirs.
+//! -- inside the user's Windows session, as SYSTEM, the way Horizon's
+//! Blast worker runs: this service's own token moved to that session. So
+//! it can follow the session's input desktop -- Winlogon's while the user
+//! signs in, the lock screen or UAC is up, which is SYSTEM's alone -- and
+//! show and drive all of it, from before the user is signed in. Which
+//! user the session is for, shade-session is told (SessionInit).
 //!
 //! Either way the session's channel is its stdin and stdout, and its
 //! stderr goes where its logs should.
@@ -21,9 +23,13 @@ use std::ptr;
 use anyhow::{anyhow, bail, Result};
 use tokio::io::{AsyncRead, AsyncWrite};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0,
+    CloseHandle, DuplicateHandle, GetLastError, SetHandleInformation, DUPLICATE_SAME_ACCESS, HANDLE,
+    HANDLE_FLAG_INHERIT, WAIT_OBJECT_0,
 };
-use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, EqualSid, TOKEN_USER, SECURITY_ATTRIBUTES};
+use windows_sys::Win32::Security::{
+    DuplicateTokenEx, EqualSid, GetTokenInformation, SecurityImpersonation, SetTokenInformation, TokenPrimary,
+    TokenSessionId, TokenUser, SECURITY_ATTRIBUTES, TOKEN_ALL_ACCESS, TOKEN_DUPLICATE, TOKEN_QUERY, TOKEN_USER,
+};
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
@@ -33,7 +39,8 @@ use windows_sys::Win32::System::RemoteDesktop::{
     WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessAsUserW, DeleteProcThreadAttributeList, GetExitCodeProcess, InitializeProcThreadAttributeList,
+    CreateProcessAsUserW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
+    InitializeProcThreadAttributeList, OpenProcess, OpenProcessToken, PROCESS_DUP_HANDLE,
     TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW,
     CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, INFINITE, PROCESS_INFORMATION,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
@@ -94,7 +101,45 @@ impl Killer {
     }
 }
 
+/// A session process that handles can be put into (Process::handle_target),
+/// valid independently of the Process.
+pub struct HandleTarget(OwnedProcess);
+
+impl HandleTarget {
+    /// Copies `handle`, a handle in process `source_pid`, into the session
+    /// process; its value there. LocalSystem only, for TermService's.
+    pub fn adopt(&self, source_pid: u32, handle: u32) -> Result<u64> {
+        let source = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, source_pid) };
+        if source.is_null() {
+            bail!("cannot open process {source_pid} (error {})", unsafe { GetLastError() });
+        }
+        let mut copy: HANDLE = ptr::null_mut();
+        let ok = unsafe {
+            DuplicateHandle(source, handle as usize as HANDLE, self.0 .0, &mut copy, 0, 0, DUPLICATE_SAME_ACCESS)
+        };
+        let error = unsafe { GetLastError() };
+        unsafe { CloseHandle(source) };
+        if ok == 0 {
+            bail!("cannot copy handle {handle:#x} from process {source_pid} (error {error})");
+        }
+        Ok(copy as usize as u64)
+    }
+}
+
 impl Process {
+    /// What handles can be put into this process through, later.
+    pub fn handle_target(&self) -> Option<HandleTarget> {
+        let own = match self {
+            Process::Child(c) => c.raw_handle()? as HANDLE,
+            Process::Handle(h) => h.0,
+        };
+        let mut dup: HANDLE = ptr::null_mut();
+        let ok = unsafe {
+            DuplicateHandle(GetCurrentProcess(), own, GetCurrentProcess(), &mut dup, PROCESS_DUP_HANDLE, 0, 0)
+        };
+        (ok != 0).then(|| HandleTarget(OwnedProcess(dup)))
+    }
+
     pub fn pid(&self) -> Option<u32> {
         match self {
             Process::Child(c) => c.id(),
@@ -199,38 +244,37 @@ fn token_is(token: HANDLE, sid: &str) -> bool {
     }
 }
 
-/// The account's interactive Windows session, connected and showing a
-/// desktop, and its token. Err with a message for the user when there is
-/// none (a disconnected session has no display to capture).
-fn user_session(account: &Account) -> Result<(u32, HANDLE)> {
+/// The account's Windows sessions: (id, connected) for each.
+fn account_sessions(account: &Account) -> Result<Vec<(u32, bool)>> {
     let mut infos: *mut WTS_SESSION_INFOW = ptr::null_mut();
     let mut count = 0u32;
     if unsafe { WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut infos, &mut count) } == 0 {
         bail!("cannot list Windows sessions (error {})", unsafe { GetLastError() });
     }
     let sessions = unsafe { std::slice::from_raw_parts(infos, count as usize) };
-    let mut found = None;
-    let mut disconnected = false;
+    let mut found = Vec::new();
     for s in sessions {
         let mut token: HANDLE = ptr::null_mut();
         if unsafe { WTSQueryUserToken(s.SessionId, &mut token) } == 0 {
             continue; // no user signed in there
         }
-        if !token_is(token, &account.sid) {
-            unsafe { CloseHandle(token) };
-            continue;
+        if token_is(token, &account.sid) {
+            found.push((s.SessionId, s.State == WTSActive));
         }
-        if s.State == WTSActive && found.is_none() {
-            found = Some((s.SessionId, token));
-        } else {
-            disconnected = true;
-            unsafe { CloseHandle(token) };
-        }
+        unsafe { CloseHandle(token) };
     }
     unsafe { WTSFreeMemory(infos.cast()) };
-    match found {
-        Some(f) => Ok(f),
-        None if disconnected => bail!(
+    Ok(found)
+}
+
+/// The account's interactive Windows session, connected and showing a
+/// desktop. Err with a message for the user when there is none (a
+/// disconnected session has no display to capture).
+fn user_session(account: &Account) -> Result<u32> {
+    let sessions = account_sessions(account)?;
+    match sessions.iter().find(|(_, active)| *active) {
+        Some((id, _)) => Ok(*id),
+        None if !sessions.is_empty() => bail!(
             "{}'s Windows session on this host is disconnected; reconnect it (console or Remote Desktop) first",
             account.name
         ),
@@ -262,32 +306,52 @@ pub fn log_off(id: u32) -> Result<()> {
 
 /// Whether the account has a connected interactive Windows session here.
 pub fn has_active_session(account: &Account) -> bool {
-    match user_session(account) {
-        Ok((_, token)) => {
-            unsafe { CloseHandle(token) };
-            true
-        }
-        Err(_) => false,
-    }
+    user_session(account).is_ok()
 }
 
-/// Starts `exe -S args...` in Windows session `session_id`, which must be
-/// the account's, as that account -- as spawn_as_user does, for a session
-/// ghost-wrds just signed them in to. LocalSystem only.
-pub fn spawn_in_session(exe: &Path, args: &[String], account: &Account, session_id: u32, log: File) -> Result<Spawned> {
+/// Whether the account has a Windows session here, connected or not.
+pub fn has_session(account: &Account) -> bool {
+    account_sessions(account).is_ok_and(|s| !s.is_empty())
+}
+
+/// This process's token (LocalSystem's), as a primary token for Windows
+/// session `session_id`.
+fn system_token_for(session_id: u32) -> Result<HANDLE> {
+    let mut own: HANDLE = ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &mut own) } == 0 {
+        bail!("cannot open this service's token (error {})", unsafe { GetLastError() });
+    }
     let mut token: HANDLE = ptr::null_mut();
-    if unsafe { WTSQueryUserToken(session_id, &mut token) } == 0 {
-        bail!("no user token for Windows session {session_id} yet (error {})", unsafe { GetLastError() });
+    let duplicated =
+        unsafe { DuplicateTokenEx(own, TOKEN_ALL_ACCESS, ptr::null(), SecurityImpersonation, TokenPrimary, &mut token) };
+    let error = unsafe { GetLastError() };
+    unsafe { CloseHandle(own) };
+    if duplicated == 0 {
+        bail!("cannot duplicate this service's token (error {error})");
     }
-    if !token_is(token, &account.sid) {
+    // Needs SE_TCB_NAME, which LocalSystem has.
+    let id = session_id;
+    if unsafe {
+        SetTokenInformation(token, TokenSessionId, (&id as *const u32).cast(), std::mem::size_of::<u32>() as u32)
+    } == 0
+    {
+        let error = unsafe { GetLastError() };
         unsafe { CloseHandle(token) };
-        bail!("Windows session {session_id} is not {}'s", account.name);
+        bail!("cannot move a token to Windows session {session_id} (error {error})");
     }
+    Ok(token)
+}
+
+/// Starts `exe -S args...` in Windows session `session_id`, as SYSTEM, with
+/// `log` as its stderr: in a session ghost-wrds is signing a user in to,
+/// from its sign-in screen on. LocalSystem only.
+pub fn spawn_in_session(exe: &Path, args: &[String], session_id: u32, log: File) -> Result<Spawned> {
+    let token = system_token_for(session_id)?;
     let result = spawn_with_token(exe, args, token, log);
     unsafe { CloseHandle(token) };
     let mut spawned = result?;
     spawned.windows_session = session_id;
-    tracing::info!("starting shade-session in Windows session {session_id} as {}", account.name);
+    tracing::info!("starting shade-session in Windows session {session_id}");
     Ok(spawned)
 }
 
@@ -307,17 +371,11 @@ fn pipe(child_reads: bool) -> Result<(HANDLE, HANDLE)> {
     Ok((ours, theirs))
 }
 
-/// Starts `exe -S args...` in the account's interactive Windows session as
-/// that account, with `log` as its stderr. LocalSystem only (it needs
-/// SE_TCB_NAME for WTSQueryUserToken).
-pub fn spawn_as_user(exe: &Path, args: &[String], account: &Account, log: File) -> Result<Spawned> {
-    let (session_id, token) = user_session(account)?;
-    let result = spawn_with_token(exe, args, token, log);
-    unsafe { CloseHandle(token) };
-    let mut spawned = result?;
-    spawned.windows_session = session_id;
-    tracing::info!("starting shade-session in Windows session {session_id} as {}", account.name);
-    Ok(spawned)
+/// Starts `exe -S args...` in the account's interactive Windows session, as
+/// spawn_in_session does.
+pub fn spawn_in_user_session(exe: &Path, args: &[String], account: &Account, log: File) -> Result<Spawned> {
+    let session_id = user_session(account)?;
+    spawn_in_session(exe, args, session_id, log)
 }
 
 fn quote(arg: &str) -> String {
