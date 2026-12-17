@@ -17,6 +17,7 @@
 #include "gdp/error_codes.hpp"
 #include "gdp/version.hpp"
 #include "session.pb.h"
+#include "session/clipboard/win_clipboard.hpp"
 #include "session/input/input_injector.hpp"
 #include "session/service_channel.hpp"
 #include "session/session_cert.hpp"
@@ -264,6 +265,16 @@ int main(int argc, char **argv) {
 	sc.host_name = shade::computer_name();
 	sc.bitrate_ceiling_bps = pc.bitrate_bps;
 
+	// Text copied either side (gdp-spec.md §7.9), offered only if this can
+	// watch the session's clipboard.
+	shade::WinClipboard clipboard;
+	bool have_clipboard = clipboard.start(&error);
+	if (have_clipboard) {
+		sc.capabilities.push_back(gdp::kCapabilityClipboard);
+	} else {
+		SHADE_LOG_INFO("no clipboard sync: %s", error.c_str());
+	}
+
 	auto report_viewer = [&](bool attached) {
 		if (service) {
 			shade::control::SessionToService msg;
@@ -315,6 +326,8 @@ int main(int argc, char **argv) {
 		pipeline.output_size(w, h);
 		*refresh_mhz = (uint32_t)fps * 1000;
 	};
+	hooks.clipboard_received = [&](const std::string &text) { clipboard.set_text(text); };
+	hooks.clipboard_text = [&] { return clipboard.current(); };
 	hooks.input = [&](const gdp::session::InputEnvelope &env) {
 		if (env.has_key()) {
 			injector.key(env.key().hid_usage(), env.key().state() == gdp::session::KEY_STATE_PRESSED);
@@ -392,6 +405,10 @@ int main(int argc, char **argv) {
 	while (!g_stop) {
 		WaitForSingleObject(pipeline.event_handle(), 2);
 		server.poll();
+		std::string copied;
+		if (have_clipboard && clipboard.take_change(&copied)) {
+			server.send_clipboard(copied);
+		}
 		shade::PipelineEvent ev;
 		while (pipeline.pop(&ev)) {
 			switch (ev.kind) {

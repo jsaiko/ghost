@@ -240,6 +240,7 @@ void SessionServer::accept_viewer(Pending *p, const gs::SessionHello &hello, con
 	std::vector<std::string> offered_caps(hello.capabilities().begin(), hello.capabilities().end());
 	std::vector<std::string> caps = gdp::negotiate_capabilities(offered_caps, config_.capabilities);
 	v->bt709 = gdp::has_capability(caps, gdp::kCapabilityColor);
+	v->clipboard = gdp::has_capability(caps, gdp::kCapabilityClipboard);
 
 	int width = 0;
 	int height = 0;
@@ -294,6 +295,10 @@ void SessionServer::accept_viewer(Pending *p, const gs::SessionHello &hello, con
 
 	if (have_cursor_) {
 		send_cursor_shape(cursor_);
+	}
+	// §7.9: the clipboard may have changed while no viewer was attached.
+	if (hooks_.clipboard_text) {
+		send_clipboard(hooks_.clipboard_text());
 	}
 	if (hooks_.viewer_attached) {
 		hooks_.viewer_attached(v->bt709);
@@ -362,6 +367,17 @@ void SessionServer::on_control(const gs::ControlEnvelope &env) {
 			viewer_->resize_answers_owed++; // in line behind the one being waited on
 		} else {
 			send_displays_changed();
+		}
+	} else if (env.has_clipboard()) {
+		const gs::ClipboardData &c = env.clipboard();
+		if (viewer_->clipboard && c.mime_type() == gdp::kClipboardMimeText &&
+			viewer_->clipboard_echo.should_apply(c.data())) {
+			// Before it's applied: the clipboard's change notice comes back
+			// as a local change, which must not go back to the viewer.
+			viewer_->clipboard_echo.note_applied(c.data());
+			if (hooks_.clipboard_received) {
+				hooks_.clipboard_received(c.data());
+			}
 		}
 	} else if (env.has_logout_request()) {
 		if (hooks_.logout_requested) {
@@ -459,6 +475,18 @@ void SessionServer::send_displays_changed() {
 	color->set_transfer(gs::COLOR_TRANSFER_SRGB);
 	color->set_bit_depth(8);
 	color->set_chroma(gs::CHROMA_420);
+	send_control(env);
+}
+
+void SessionServer::send_clipboard(const std::string &text) {
+	Viewer *v = viewer_.get();
+	if (!active() || v->closed || !v->clipboard || !v->clipboard_echo.should_send(text)) {
+		return;
+	}
+	v->clipboard_echo.note_sent(text);
+	gs::ControlEnvelope env;
+	env.mutable_clipboard()->set_mime_type(gdp::kClipboardMimeText);
+	env.mutable_clipboard()->set_data(text);
 	send_control(env);
 }
 

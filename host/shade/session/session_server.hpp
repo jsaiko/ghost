@@ -12,6 +12,7 @@
 // Everything runs on the thread that calls poll().
 #pragma once
 
+#include "gdp/clipboard.hpp"
 #include "gdp/clock.hpp"
 #include "gdp/framing.hpp"
 #include "gdp/transport.hpp"
@@ -69,6 +70,11 @@ public:
 		// Ending it closes the viewer with SESSION_ENDED, which is the
 		// request's only answer.
 		std::function<void()> logout_requested;
+		// With "clipboard" in effect (§7.9): text the viewer copied, to put
+		// on this session's clipboard, and what that holds now, sent once
+		// as a viewer is accepted. UTF-8, LF line ends.
+		std::function<void(const std::string &text)> clipboard_received;
+		std::function<std::string()> clipboard_text;
 	};
 
 	SessionServer(Config config, Hooks hooks);
@@ -88,6 +94,9 @@ public:
 	void send_cursor_shape(const CursorImage &cursor);
 	// Sent only while the client moves the pointer relatively (§7.4).
 	void send_cursor_position(double x, double y);
+	// Text copied in this session (§7.9): sent if "clipboard" is in effect
+	// and it isn't empty, too long, or the viewer's own text coming back.
+	void send_clipboard(const std::string &text);
 
 	// Ends the viewer's connection with `code` (gdp-spec.md §12).
 	void close_viewer(uint64_t code);
@@ -130,6 +139,8 @@ private:
 		// by the frames' new size, or as they are at resize_answer_due_us.
 		uint32_t resize_answers_owed = 0;
 		uint64_t resize_answer_due_us = 0;
+		bool clipboard = false;
+		gdp::ClipboardEcho clipboard_echo;
 	};
 
 	void on_new_connection(std::unique_ptr<gdp::Connection> conn);

@@ -154,6 +154,11 @@ The pointer is a hardware cursor (`IddCxMonitorSetupHardwareCursor`): Windows
 leaves it out of the frames, and the viewer draws it from the shape and
 position shade-session sends, with no second, lagging copy in the picture.
 
+Text copied on either side reaches the other's clipboard (`clipboard`,
+gdp-spec.md §7.9; `session/clipboard/win_clipboard.hpp`): shade-session
+watches the session's clipboard with a format listener and puts the
+viewer's text on it as `CF_UNICODETEXT`. Text only, so far.
+
 Not yet: encoding from the swap chain here instead of capturing it again.
 
 `shade session-test` starts a session for the account it runs as, as

@@ -48,6 +48,7 @@ add_executable(shade-session
   "${SHADE_PROTO_GEN_DIR}/shade_control.pb.cc"
   session/capture/cursor_convert.cpp
   session/capture/dxgi_duplication.cpp
+  session/clipboard/win_clipboard.cpp
   session/capture/gdi_capture.cpp
   session/encode/color_convert.cpp
   session/encode/x264_encoder.cpp
