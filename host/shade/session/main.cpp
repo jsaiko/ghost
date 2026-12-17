@@ -30,6 +30,7 @@
 #include <windows.h>
 
 #include <timeapi.h>
+#include <wtsapi32.h>
 
 #include <openssl/crypto.h>
 
@@ -73,7 +74,49 @@ BOOL WINAPI on_console_ctrl(DWORD) {
 	return TRUE;
 }
 
+// The WinStation this process's Windows session is connected through:
+// "Console", "RDP-Tcp#3", ghost-wrds's "GDP-Tcp#5" ... Empty if unknown.
+std::wstring winstation_name() {
+	wchar_t *name = nullptr;
+	DWORD size = 0;
+	if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSWinStationName, &name,
+			&size) ||
+		!name) {
+		return {};
+	}
+	std::wstring result = name;
+	WTSFreeMemory(name);
+	return result;
+}
+
+// Whether `winstation` is one of ghost-wrds's connections.
+bool is_gdp_winstation(const std::wstring &winstation) {
+	static const wchar_t kGdp[] = L"GDP-Tcp";
+	const size_t n = wcslen(kGdp);
+	return winstation.size() >= n && _wcsnicmp(winstation.c_str(), kGdp, n) == 0 &&
+		(winstation.size() == n || winstation[n] == L'#');
+}
+
+// Set when this session is GDP's (ghost-wrds connected it): it ends if the
+// console or an RDP or Horizon client takes it, as they can at any time.
+std::atomic<bool> g_end_on_take_over{false};
+
 LRESULT CALLBACK on_end_session(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+	// Windows connected the session somewhere: ghost-wrds reconnecting it,
+	// or the console or another client taking it from the viewer, who is
+	// closed then, as an RDP client taken over is disconnected.
+	if (msg == WM_WTSSESSION_CHANGE && (wparam == WTS_CONSOLE_CONNECT || wparam == WTS_REMOTE_CONNECT) &&
+		g_end_on_take_over) {
+		std::wstring winstation = winstation_name();
+		if (!winstation.empty() && !is_gdp_winstation(winstation)) {
+			const bool console = wparam == WTS_CONSOLE_CONNECT;
+			SHADE_LOG_INFO("the session was taken over %s (%ls); ending",
+				console ? "at the console" : "by another client", winstation.c_str());
+			g_end_code = (uint64_t)(console ? gdp::ErrorCode::kEndedByLocalLogin : gdp::ErrorCode::kTakenOver);
+			g_stop = true;
+		}
+		return 0;
+	}
 	// wparam: the session is ending (no program cancelled it).
 	if (msg == WM_ENDSESSION && wparam) {
 		SHADE_LOG_INFO("Windows is ending the session (%s); ending",
@@ -94,7 +137,8 @@ LRESULT CALLBACK on_end_session(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpara
 // end then, closing the viewer with SESSION_ENDED. WTS_SESSION_LOGOFF comes
 // too late, after the kill. It takes a top-level window -- a message-only
 // one hears no such broadcast -- hidden, on a thread of its own: the
-// threads that follow the input desktop must own none.
+// threads that follow the input desktop must own none. In a GDP session
+// the window also hears the session being connected elsewhere.
 void end_on_sign_out() {
 	std::thread([] {
 		WNDCLASSW wc{};
@@ -107,6 +151,9 @@ void end_on_sign_out() {
 		if (!hwnd) {
 			SHADE_LOG_ERROR("cannot watch for signing out: %lu", GetLastError());
 			return;
+		}
+		if (g_end_on_take_over && !WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION)) {
+			SHADE_LOG_ERROR("cannot watch for the session being taken over: %lu", GetLastError());
 		}
 		MSG msg;
 		while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -237,6 +284,13 @@ int main(int argc, char **argv) {
 	timeBeginPeriod(1);
 	SetConsoleCtrlHandler(on_console_ctrl, TRUE);
 	g_viewer_closed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	// Under the service, in a session ghost-wrds connected; not under `shade
+	// serve`, which streams its own session wherever it's connected.
+	if (managed) {
+		std::wstring winstation = winstation_name();
+		g_end_on_take_over = is_gdp_winstation(winstation);
+		SHADE_LOG_INFO("Windows session connected through %ls", winstation.empty() ? L"(unknown)" : winstation.c_str());
+	}
 	end_on_sign_out();
 
 	shade::SessionCert cert;
