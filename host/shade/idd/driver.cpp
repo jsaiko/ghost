@@ -35,6 +35,7 @@
 #include <cstdio>
 #include <memory>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -107,11 +108,13 @@ void fill_signal_info(DISPLAYCONFIG_VIDEO_SIGNAL_INFO& mode, Size size, bool mon
 
 class SwapChainWorker {
 public:
-    SwapChainWorker(IDDCX_SWAPCHAIN swapchain, LUID render_adapter, HANDLE next_surface)
-        : swapchain_(swapchain),
+    SwapChainWorker(IDDCX_MONITOR monitor, IDDCX_SWAPCHAIN swapchain, LUID render_adapter, HANDLE next_surface)
+        : monitor_(monitor),
+          swapchain_(swapchain),
           render_adapter_(render_adapter),
           next_surface_(next_surface),
-          stop_(CreateEventW(nullptr, TRUE, FALSE, nullptr))
+          stop_(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+          cursor_changed_(CreateEventW(nullptr, FALSE, FALSE, nullptr))
     {
         thread_ = std::thread([this] { run(); });
     }
@@ -123,12 +126,47 @@ public:
             thread_.join();
         }
         CloseHandle(stop_);
+        CloseHandle(cursor_changed_);
     }
 
     SwapChainWorker(const SwapChainWorker&) = delete;
     SwapChainWorker& operator=(const SwapChainWorker&) = delete;
 
+    // Has the monitor's pointer passed to the driver rather than drawn into
+    // the frames: the viewer draws the pointer itself (shade-session sends
+    // its shape and position), and a second, older copy in the picture
+    // trails it. Windows forgets this with each new swap chain.
+    void setup_hardware_cursor()
+    {
+        IDARG_IN_SETUP_HWCURSOR in{};
+        in.CursorInfo.Size = sizeof in.CursorInfo;
+        in.CursorInfo.ColorXorCursorSupport = IDDCX_XOR_CURSOR_SUPPORT_FULL;
+        in.CursorInfo.AlphaCursorSupport = TRUE;
+        in.CursorInfo.MaxX = kMaxCursor;
+        in.CursorInfo.MaxY = kMaxCursor;
+        in.hNewCursorDataAvailable = cursor_changed_;
+        NTSTATUS status = IddCxMonitorSetupHardwareCursor(monitor_, &in);
+        log(L"hardware cursor: 0x%08lx", status);
+    }
+
 private:
+    // The largest pointer, a side: what accessibility settings make.
+    static constexpr UINT kMaxCursor = 256;
+
+    // Takes Windows's news of the pointer, which nothing here needs: the
+    // session reads the pointer itself (GetCursorInfo).
+    void drain_cursor()
+    {
+        IDARG_IN_QUERY_HWCURSOR in{};
+        in.LastShapeId = cursor_shape_id_;
+        in.ShapeBufferSizeInBytes = static_cast<UINT>(cursor_shape_.size());
+        in.pShapeBuffer = cursor_shape_.data();
+        IDARG_OUT_QUERY_HWCURSOR out{};
+        if (SUCCEEDED(IddCxMonitorQueryHardwareCursor(monitor_, &in, &out)) && out.IsCursorShapeUpdated) {
+            cursor_shape_id_ = out.CursorShapeInfo.ShapeId;
+        }
+    }
+
     void run()
     {
         DWORD task = 0;
@@ -183,10 +221,13 @@ private:
             IDARG_OUT_RELEASEANDACQUIREBUFFER buffer{};
             HRESULT hr = IddCxSwapChainReleaseAndAcquireBuffer(swapchain_, &buffer);
             if (hr == E_PENDING) {
-                HANDLE waits[] = {next_surface_, stop_};
-                DWORD w = WaitForMultipleObjects(2, waits, FALSE, 100);
+                HANDLE waits[] = {next_surface_, stop_, cursor_changed_};
+                DWORD w = WaitForMultipleObjects(3, waits, FALSE, 100);
                 if (w == WAIT_OBJECT_0 + 1) {
                     break;
+                }
+                if (w == WAIT_OBJECT_0 + 2) {
+                    drain_cursor();
                 }
                 continue;
             }
@@ -203,16 +244,23 @@ private:
             }
             IddCxSwapChainFinishedProcessingFrame(swapchain_);
             ++frames;
+            if (WaitForSingleObject(cursor_changed_, 0) == WAIT_OBJECT_0) {
+                drain_cursor();
+            }
             if (WaitForSingleObject(stop_, 0) == WAIT_OBJECT_0) {
                 break;
             }
         }
     }
 
+    IDDCX_MONITOR monitor_;
     IDDCX_SWAPCHAIN swapchain_;
     LUID render_adapter_;
     HANDLE next_surface_;
     HANDLE stop_;
+    HANDLE cursor_changed_;
+    std::vector<BYTE> cursor_shape_ = std::vector<BYTE>(kMaxCursor * kMaxCursor * 4);
+    DWORD cursor_shape_id_ = 0;
     std::thread thread_;
 };
 
@@ -571,8 +619,12 @@ NTSTATUS monitor_assign_swapchain(IDDCX_MONITOR monitor, const IDARG_IN_SETSWAPC
 {
     DeviceContext* ctx = WdfObjectGet_DeviceContext(WdfObjectGet_MonitorContext(monitor)->device);
     delete ctx->worker;
-    ctx->worker = new (std::nothrow) SwapChainWorker(in->hSwapChain, in->RenderAdapterLuid, in->hNextSurfaceAvailable);
+    ctx->worker =
+        new (std::nothrow) SwapChainWorker(monitor, in->hSwapChain, in->RenderAdapterLuid, in->hNextSurfaceAvailable);
     log(L"swap chain assigned");
+    if (ctx->worker) {
+        ctx->worker->setup_hardware_cursor();
+    }
     return ctx->worker ? STATUS_SUCCESS : STATUS_NO_MEMORY;
 }
 
