@@ -54,6 +54,30 @@ unsigned long license_cert_type()
     return dword(L"LicenseCertType", 1);
 }
 
+bool audio_playback()
+{
+    return dword(L"AudioPlayback", 1) != 0;
+}
+
+std::wstring audio_enumerator_dll()
+{
+    wchar_t buf[MAX_PATH];
+    DWORD size = sizeof buf;
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, kKey, L"AudioEnumeratorDll", RRF_RT_REG_SZ, nullptr, buf, &size) ==
+            ERROR_SUCCESS &&
+        buf[0]) {
+        return buf;
+    }
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&audio_enumerator_dll), &self) ||
+        !GetModuleFileNameW(self, buf, MAX_PATH)) {
+        return L"ghost-audio.dll";
+    }
+    std::wstring path = buf;
+    return path.substr(0, path.find_last_of(L'\\') + 1) + L"ghost-audio.dll";
+}
+
 bool settings_groups(unsigned& groups)
 {
     DWORD v = 0;

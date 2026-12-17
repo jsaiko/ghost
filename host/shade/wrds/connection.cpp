@@ -166,7 +166,9 @@ void Connection::fill_common(T& s, unsigned groups) const
         s.fDisableLPT = TRUE;
         s.fDisableClip = TRUE;
         s.fDisablePNP = TRUE;
-        s.fNoAudioPlayback = TRUE;
+        // Audio, though, the session plays on devices of its own, which
+        // ghost-audio.dll gives it (WTS_QUERY_AUDIOENUM_DLL).
+        s.fNoAudioPlayback = !config::audio_playback();
         s.fRemoteConsoleAudio = FALSE;
     }
 
@@ -508,7 +510,27 @@ HRESULT Connection::QueryProperty(GUID query, ULONG num_in, ULONG num_out, PWRDS
                                   PWRDS_PROPERTY_VALUE out)
 {
     (void)in;
-    (void)out;
+    if (query == WTS_QUERY_AUDIOENUM_DLL && config::audio_playback() && num_out >= 1 && out) {
+        // Which DLL gives the session its audio devices: ghost-audio.dll
+        // (audio/dllmain.cpp), which MMDevAPI loads in each of the
+        // session's programs that uses audio, and in the audio engine.
+        // Unanswered, the session has no audio devices at all, whatever
+        // the WinStation says. Asked over and over: told once.
+        std::wstring dll = config::audio_enumerator_dll();
+        size_t bytes = (dll.size() + 1) * sizeof(wchar_t);
+        auto* name = static_cast<WCHAR*>(CoTaskMemAlloc(bytes));
+        if (!name) {
+            return E_OUTOFMEMORY;
+        }
+        std::memcpy(name, dll.c_str(), bytes);
+        out[0].Type = WRDS_VALUE_TYPE_STRING;
+        out[0].u.strVal.size = static_cast<ULONG>(dll.size() + 1);
+        out[0].u.strVal.pstrVal = name;
+        if (!audio_enum_told_.exchange(true)) {
+            trace(L"QueryProperty(WTS_QUERY_AUDIOENUM_DLL): %s", dll.c_str());
+        }
+        return S_OK;
+    }
     trace(L"QueryProperty(%s %s, %lu in, %lu out): not implemented", property_name(query), guid_text(query).c_str(),
           num_in, num_out);
     return E_NOTIMPL;

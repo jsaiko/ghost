@@ -45,6 +45,13 @@ const SETTINGS_KEY: &str = r"SOFTWARE\ghost\wrds";
 /// may write there; SYSTEM and Administrators have it all.
 const LOG_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;NS)";
 
+/// The sessions' audio devices (../audio), installed beside the provider.
+const AUDIO_DLL: &str = "ghost-audio.dll";
+/// Its log directory: it loads into the session's programs (any user), the
+/// audio engine (LocalService) and audiosrv, all of which write there.
+const AUDIO_LOG_DIR_SDDL: &str =
+    "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)(A;OICI;0x1301bf;;;LS)(A;OICI;0x1301bf;;;NS)";
+
 const MAX_FRAME: u32 = 64 * 1024;
 
 // --- Registration ---
@@ -127,6 +134,11 @@ pub fn log_dir() -> PathBuf {
     service::state_dir().parent().map(|p| p.join("wrds")).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData\ghost\wrds"))
 }
 
+/// %ProgramData%\ghost\audio: where ghost-audio.dll logs (audio/audio_log.cpp).
+fn audio_log_dir() -> PathBuf {
+    log_dir().with_file_name("audio")
+}
+
 pub fn is_registered() -> bool {
     Key::open(&format!(r"{WINSTATIONS_KEY}\{WINSTATION}"), KEY_READ).is_some()
 }
@@ -188,7 +200,11 @@ pub fn install(dll_src: Option<PathBuf>) -> Result<()> {
     station.set_dword("fInheritAutoLogon", 1)?;
     station.set_dword("fPromptForPassword", 0)?;
     station.set_dword("MaxInstanceCount", u32::MAX)?;
+    // The sessions' audio devices: ghost-audio.dll, as ghost-wrds answers
+    // WTS_QUERY_AUDIOENUM_DLL; this is what the audio engine falls back on.
+    station.set_str("AudioEnumeratorDll", &dir.join(AUDIO_DLL).to_string_lossy())?;
     println!("registered the {WINSTATION} WinStation (protocol {CLSID})");
+    service::create_dir_with_acl(&audio_log_dir(), AUDIO_LOG_DIR_SDDL)?;
 
     // The provider's settings (wrds/config.hpp): kept across installs.
     Key::create(SETTINGS_KEY)?;

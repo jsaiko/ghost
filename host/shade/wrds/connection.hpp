@@ -166,6 +166,8 @@ private:
     uint32_t want_width_ = 0;
     uint32_t want_height_ = 0;
     uint32_t want_refresh_ = 0;
+    // Whether WTS_QUERY_AUDIOENUM_DLL's answer has been logged.
+    std::atomic<bool> audio_enum_told_{false};
 };
 
 }  // namespace wrds

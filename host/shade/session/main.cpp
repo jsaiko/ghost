@@ -17,6 +17,7 @@
 #include "gdp/error_codes.hpp"
 #include "gdp/version.hpp"
 #include "session.pb.h"
+#include "session/audio/audio_pipeline.hpp"
 #include "session/clipboard/win_clipboard.hpp"
 #include "session/input/input_injector.hpp"
 #include "session/service_channel.hpp"
@@ -265,6 +266,18 @@ int main(int argc, char **argv) {
 	sc.host_name = shade::computer_name();
 	sc.bitrate_ceiling_bps = pc.bitrate_bps;
 
+	// The session's audio (gdp-spec.md §10): its output device, "Remote
+	// Audio (Ghost)", which ghost-audio.dll gives only the sessions
+	// ghost-wrds creates -- so only a session the service started has any.
+	shade::AudioPipeline audio;
+	if (managed) {
+		if (audio.open(&error)) {
+			sc.audio = audio.format();
+		} else {
+			SHADE_LOG_INFO("no audio: %s", error.c_str());
+		}
+	}
+
 	// Text copied either side (gdp-spec.md §7.9), offered only if this can
 	// watch the session's clipboard.
 	shade::WinClipboard clipboard;
@@ -286,10 +299,12 @@ int main(int argc, char **argv) {
 	hooks.viewer_attached = [&](bool bt709) {
 		injector.set_output_rect(pipeline.output_rect());
 		pipeline.set_active(true, bt709 ? shade::YuvMatrix::Bt709 : shade::YuvMatrix::Bt601);
+		audio.set_encoding(true);
 		report_viewer(true);
 	};
 	hooks.viewer_detached = [&] {
 		pipeline.set_active(false, shade::YuvMatrix::Bt601);
+		audio.set_encoding(false);
 		injector.release_all();
 		report_viewer(false);
 	};
@@ -408,6 +423,10 @@ int main(int argc, char **argv) {
 		std::string copied;
 		if (have_clipboard && clipboard.take_change(&copied)) {
 			server.send_clipboard(copied);
+		}
+		shade::AudioPipeline::Packet packet;
+		while (audio.pop(&packet)) {
+			server.send_audio(packet.data, packet.capture_us);
 		}
 		shade::PipelineEvent ev;
 		while (pipeline.pop(&ev)) {

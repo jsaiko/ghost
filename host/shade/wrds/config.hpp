@@ -16,6 +16,8 @@
 //   ProtocolType   DWORD  what the session reports as its protocol
 //                         (WTSClientProtocolType): default 2, RDP
 //   SettingsGroups DWORD  the settings groups OnConnected offers first
+//   AudioPlayback  DWORD  whether sessions get audio devices: 1 (default), 0
+//   AudioEnumeratorDll SZ the DLL that gives them: ghost-audio.dll
 
 #pragma once
 
@@ -36,6 +38,13 @@ unsigned long license_cert_type();
 // bits) OnConnected offers first; absent (the default), whichever
 // TermService last took.
 bool settings_groups(unsigned& groups);
+// AudioPlayback DWORD: whether sessions get audio devices, from
+// audio_enumerator_dll() (connection.cpp): 1 (the default), or 0 for no
+// audio.
+bool audio_playback();
+// AudioEnumeratorDll SZ: the DLL that gives sessions their audio devices
+// (WTS_QUERY_AUDIOENUM_DLL); absent, ghost-audio.dll beside this one.
+std::wstring audio_enumerator_dll();
 
 // Who may connect through `winstation`: its own Security value, or the
 // WinStations DefaultSecurity RDP and Horizon use, as a self-relative

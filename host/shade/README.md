@@ -14,6 +14,7 @@ independent of the Linux host (`ghostd`, `wraith`) and shares only
 | `shade-session.exe` | C++ | working | The session agent: captures, encodes and streams one session's desktop, injects input. |
 | `ghost-wrds.dll` | C++ | experimental | RDS protocol provider: lets TermService create and sign in sessions for GDP connections. |
 | `ghost-idd` | C++ | experimental | Indirect display driver in remote-session mode: each session's display, and frames on the GPU. |
+| `ghost-audio.dll` | C++ | experimental | Remote Desktop audio endpoint enumerator: each session's speakers, whose sound shade-session sends. |
 | `shade-probe.exe` | C++ | dev tool | A headless GDP client, for testing where spectre can't run. |
 
 ```
@@ -165,6 +166,54 @@ Not yet: encoding from the swap chain here instead of capturing it again.
 the lobby does after a sign-in, and prints `-p PORT -P CERT -t TOKEN`
 for it: the session start and tokens, tested without a password.
 
+## ghost-audio
+
+The audio devices of the sessions ghost-wrds creates: a custom Remote
+Desktop audio endpoint enumerator, as Horizon's `vmwrdsaudio.dll` is
+("Implementing a Custom Audio Endpoint Enumerator", Microsoft Learn).
+ghost-wrds names it to TermService (`WTS_QUERY_AUDIOENUM_DLL`), and the
+`GDP-Tcp` WinStation's `AudioEnumeratorDll` names it too; Windows's
+audio service then loads it in every program of the session that uses
+audio, and in the audio engine (`audiodg`), and the session has one
+output device, "Remote Audio (Ghost)" (`audio/devices.cpp`). Without an
+answer, a session has no audio device at all.
+
+The device hands the engine its own endpoint (`IAudioOutputEndpointRT`,
+`audio/render_endpoint.cpp`) and leaves everything else (`IAudioClient`,
+volume, meters) to Windows (`E_NOINTERFACE`). The engine writes the
+session's mix into it, 32-bit float at 48 kHz stereo, a 10 ms pass at a
+time, and the endpoint copies each pass into a ring shade-session made
+for the Windows session, `Global\ghost-audio-<session id>`
+(`audio/audio_ring.h`); shade-session reads it and sends it to the
+viewer as Opus (gdp-spec.md §10). While nothing plays the engine stops
+the device, and nothing is sent.
+
+It loads into other programs, so it has no dependencies beyond the
+system's and the static CRT, and pins itself in the audio engine:
+Windows would otherwise unload it under the endpoint it handed out. It
+logs to `%ProgramData%\ghost\audio\audio.log` (writable by users,
+LocalService and NetworkService, as everything that loads it runs as
+one of them). `AudioPlayback` = 0 under `HKLM\SOFTWARE\ghost\wrds`
+turns session audio off; `AudioEnumeratorDll` names another enumerator
+(`rdpendp.dll`, Windows's own, gives a device that plays nowhere).
+
+**Chrome and Edge** play audio from a sandboxed process that loads only
+Microsoft-signed DLLs, so no third-party audio enumerator (Citrix's and
+Horizon's included) gets their sound. Turn their audio sandbox off with
+the `AudioSandboxEnabled` policy, by Group Policy or on the host:
+
+```
+reg add HKLM\SOFTWARE\Policies\Google\Chrome /v AudioSandboxEnabled /t REG_DWORD /d 0 /f
+reg add HKLM\SOFTWARE\Policies\Microsoft\Edge /v AudioSandboxEnabled /t REG_DWORD /d 0 /f
+```
+
+The browser picks it up when it next starts. Other programs play through
+the device as they are.
+
+Not yet: a microphone (`IAudioInputEndpointRT`, the same way back),
+audio for console sessions, and a signature (Microsoft asks for one, so
+that protected processes can load it).
+
 ## shade-session
 
 Runs inside the session it streams, as that session's user. Under
@@ -187,8 +236,10 @@ What it does now:
 - One viewer, take-over, the pending-connection rules of §6.3.
 - The input desktop, followed: under the service (as SYSTEM), sign-in,
   the lock screen and UAC too.
+- Audio: what the session plays on ghost-audio's device, as Opus (48 kHz
+  stereo, 10 ms packets), in sessions ghost-wrds created.
 
-Not yet: hardware encoders (NVENC, AMF, QSV), audio, clipboard, file
+Not yet: hardware encoders (NVENC, AMF, QSV), the microphone, file
 transfer, FEC, rate adaptation, and the device redirections. Those that
 act as the user (clipboard, files, drives) will need a helper running as
 them beside the SYSTEM `shade-session`.
@@ -203,7 +254,7 @@ cmake -S . -B build-shade -G Ninja ^
   -DVCPKG_MANIFEST_DIR=%CD%\packaging\windows\shade ^
   -DVCPKG_TARGET_TRIPLET=x64-windows ^
   -DGHOST_BUILD_SHADE=ON -DGHOST_BUILD_CLIENT=OFF -DGHOST_BUILD_LAUNCHER=OFF
-cmake --build build-shade --target shade-session shade-probe ghost-wrds shade_token_test wrds_test
+cmake --build build-shade --target shade-session shade-probe ghost-wrds ghost-audio shade_token_test wrds_test
 ctest --test-dir build-shade -R "shade|wrds"
 
 cd host\shade\service

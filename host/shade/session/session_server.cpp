@@ -12,6 +12,7 @@
 #include "session.pb.h"
 
 #include <algorithm>
+#include <cstring>
 #include <map>
 
 namespace shade {
@@ -277,6 +278,13 @@ void SessionServer::accept_viewer(Pending *p, const gs::SessionHello &hello, con
 	accept->set_encoder(config_.encoder_name);
 	accept->set_host_user(config_.host_user);
 	accept->set_host_name(config_.host_name);
+	if (config_.audio) {
+		gs::AudioConfig *audio = accept->mutable_audio();
+		audio->set_sample_rate_hz(config_.audio->sample_rate_hz);
+		audio->set_channels(config_.audio->channels);
+		audio->set_frame_ms(config_.audio->frame_ms);
+		audio->set_codec(config_.audio->codec);
+	}
 
 	// Pace datagrams at twice the ceiling: keyframes go out smoothly instead
 	// of overflowing a slower hop's buffer, ordinary frames see no delay.
@@ -488,6 +496,23 @@ void SessionServer::send_clipboard(const std::string &text) {
 	env.mutable_clipboard()->set_mime_type(gdp::kClipboardMimeText);
 	env.mutable_clipboard()->set_data(text);
 	send_control(env);
+}
+
+void SessionServer::send_audio(const std::vector<uint8_t> &packet, int64_t capture_us) {
+	if (!active() || viewer_->closed || !config_.audio || packet.empty()) {
+		return;
+	}
+	Viewer *v = viewer_.get();
+	int64_t held_us = (int64_t)gdp::monotonic_us() - capture_us;
+	gdp::AudioDatagramHeader hdr;
+	hdr.seq = v->next_audio_seq++;
+	// The capture time of its first sample on the session clock (§11).
+	uint32_t frame_us = config_.audio->frame_ms * 1000;
+	hdr.pts = v->clock.now_us() - (uint32_t)(held_us > 0 ? held_us : 0) - frame_us;
+	std::vector<uint8_t> datagram(1 + gdp::AudioDatagramHeader::kSize + packet.size());
+	hdr.encode(datagram.data());
+	std::memcpy(datagram.data() + 1 + gdp::AudioDatagramHeader::kSize, packet.data(), packet.size());
+	v->conn->send_datagram(datagram.data(), datagram.size(), /*priority=*/true);
 }
 
 void SessionServer::send_video_frame(const std::vector<uint8_t> &data, bool keyframe, int64_t capture_us,

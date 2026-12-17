@@ -4,14 +4,15 @@
 // The session connection, shade's end (gdp-spec.md §6-§11): one listening
 // port, connections held pending until their SessionHello's token checks
 // out (§6.3), one viewer at a time with take-over (§6.4), the handshake
-// (§6.5-§6.7), the control and input streams, and video sent as sliced
-// datagrams (§9).
+// (§6.5-§6.7), the control and input streams, video sent as sliced
+// datagrams (§9), and audio (§10).
 //
 // Which tokens are good is the caller's: a static token for a session
 // started by hand (§6.11), a lobby-minted one (§4.8) under the service.
 // Everything runs on the thread that calls poll().
 #pragma once
 
+#include "gdp/audio_format.hpp"
 #include "gdp/clipboard.hpp"
 #include "gdp/clock.hpp"
 #include "gdp/framing.hpp"
@@ -22,6 +23,7 @@
 #include <functional>
 #include <list>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -49,6 +51,8 @@ public:
 		std::vector<std::string> codecs = {"h264"};
 		// Capabilities this host implements (gdp-spec.md §6.7).
 		std::vector<std::string> capabilities = {"color"};
+		// The audio stream's format (§6.8), if the session has audio.
+		std::optional<gdp::AudioFormat> audio;
 	};
 
 	// What the session does with a viewer: the video pipeline and input.
@@ -97,6 +101,9 @@ public:
 	// Text copied in this session (§7.9): sent if "clipboard" is in effect
 	// and it isn't empty, too long, or the viewer's own text coming back.
 	void send_clipboard(const std::string &text);
+	// One Opus packet of Config::audio's format (§10), ahead of any video
+	// waiting to go. `capture_us` is gdp::monotonic_us() at its capture.
+	void send_audio(const std::vector<uint8_t> &packet, int64_t capture_us);
 
 	// Ends the viewer's connection with `code` (gdp-spec.md §12).
 	void close_viewer(uint64_t code);
@@ -141,6 +148,7 @@ private:
 		uint64_t resize_answer_due_us = 0;
 		bool clipboard = false;
 		gdp::ClipboardEcho clipboard_echo;
+		uint16_t next_audio_seq = 0;
 	};
 
 	void on_new_connection(std::unique_ptr<gdp::Connection> conn);

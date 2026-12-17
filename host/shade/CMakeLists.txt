@@ -11,6 +11,9 @@ find_package(OpenSSL REQUIRED)
 find_path(X264_INCLUDE_DIR x264.h REQUIRED)
 find_library(X264_LIBRARY NAMES libx264 x264 REQUIRED)
 
+# The session's audio is Opus (gdp-spec.md §10).
+find_package(Opus CONFIG REQUIRED)
+
 # What every shade process shares.
 add_library(shade_common STATIC
   common/log.cpp
@@ -46,6 +49,7 @@ add_executable(shade-session
   session/session_cert.cpp
   session/video_pipeline.cpp
   "${SHADE_PROTO_GEN_DIR}/shade_control.pb.cc"
+  session/audio/audio_pipeline.cpp
   session/capture/cursor_convert.cpp
   session/capture/dxgi_duplication.cpp
   session/clipboard/win_clipboard.cpp
@@ -61,6 +65,7 @@ target_link_libraries(shade-session PRIVATE
   gdp
   OpenSSL::Crypto
   "${X264_LIBRARY}"
+  Opus::opus
   d3d11 dxgi winmm
 )
 
@@ -93,6 +98,24 @@ target_compile_definitions(ghost-wrds PRIVATE
 target_compile_options(ghost-wrds PRIVATE /W4 /permissive- /utf-8)
 set_property(TARGET ghost-wrds PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 target_link_libraries(ghost-wrds PRIVATE ole32 advapi32 bcrypt cfgmgr32 swdevice)
+
+# ghost-audio.dll, the audio devices of GDP sessions (audio/dllmain.cpp): a
+# Remote Desktop audio endpoint enumerator. It loads into the session's
+# programs and the audio engine, so, like ghost-wrds, system libraries and
+# the static CRT only.
+add_library(ghost-audio SHARED
+  audio/dllmain.cpp
+  audio/audio_log.cpp
+  audio/devices.cpp
+  audio/render_endpoint.cpp
+  audio/ghost-audio.def
+)
+target_compile_definitions(ghost-audio PRIVATE
+  WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE _WIN32_WINNT=0x0A00
+)
+target_compile_options(ghost-audio PRIVATE /W4 /permissive- /utf-8)
+set_property(TARGET ghost-audio PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+target_link_libraries(ghost-audio PRIVATE ole32)
 
 # The provider against a stand-in for TermService (tests/wrds_test.cpp),
 # built from the same sources with a test pipe of its own.
