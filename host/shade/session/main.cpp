@@ -38,6 +38,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -46,9 +47,56 @@ std::atomic<bool> g_stop{false};
 // of the service's SessionEnd.
 std::atomic<uint64_t> g_end_code{(uint64_t)gdp::ErrorCode::kSessionEnded};
 
+// Set once the viewer has been told the session ended (or there was none).
+HANDLE g_viewer_closed = nullptr;
+// How long Windows may be kept waiting for that while it ends the session.
+constexpr DWORD kViewerCloseMs = 5000;
+
 BOOL WINAPI on_console_ctrl(DWORD) {
 	g_stop = true;
 	return TRUE;
+}
+
+LRESULT CALLBACK on_end_session(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+	// wparam: the session is ending (no program cancelled it).
+	if (msg == WM_ENDSESSION && wparam) {
+		SHADE_LOG_INFO("Windows is ending the session (%s); ending",
+			(lparam & ENDSESSION_LOGOFF) ? "the user signed out" : "shutting down");
+		g_stop = true;
+		// Windows may kill this process as soon as this returns: not before
+		// the viewer has been told.
+		WaitForSingleObject(g_viewer_closed, kViewerCloseMs);
+		return 0;
+	}
+	return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+// Signing out of Windows ends its session, and this process with it: as a
+// SYSTEM process in the session it is killed outright, and the viewer is
+// left on a connection gone silent. Windows tells the session's windows
+// (WM_ENDSESSION) as it starts to close the user's programs, before that:
+// end then, closing the viewer with SESSION_ENDED. WTS_SESSION_LOGOFF comes
+// too late, after the kill. It takes a top-level window -- a message-only
+// one hears no such broadcast -- hidden, on a thread of its own: the
+// threads that follow the input desktop must own none.
+void end_on_sign_out() {
+	std::thread([] {
+		WNDCLASSW wc{};
+		wc.lpfnWndProc = on_end_session;
+		wc.hInstance = GetModuleHandleW(nullptr);
+		wc.lpszClassName = L"shade-session";
+		RegisterClassW(&wc);
+		HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"shade-session", WS_POPUP, 0, 0, 0, 0,
+			nullptr, nullptr, wc.hInstance, nullptr);
+		if (!hwnd) {
+			SHADE_LOG_ERROR("cannot watch for signing out: %lu", GetLastError());
+			return;
+		}
+		MSG msg;
+		while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+			DispatchMessageW(&msg);
+		}
+	}).detach();
 }
 
 void usage() {
@@ -172,6 +220,8 @@ int main(int argc, char **argv) {
 	SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 	timeBeginPeriod(1);
 	SetConsoleCtrlHandler(on_console_ctrl, TRUE);
+	g_viewer_closed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	end_on_sign_out();
 
 	shade::SessionCert cert;
 	std::string error;
@@ -370,6 +420,7 @@ int main(int argc, char **argv) {
 	SHADE_LOG_INFO("stopping");
 	server.close_viewer(g_end_code);
 	server.poll();
+	SetEvent(g_viewer_closed);
 	pipeline.stop();
 	injector.release_all();
 	cert.remove_files();
