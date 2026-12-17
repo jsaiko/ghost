@@ -347,6 +347,13 @@ HRESULT Connection::GetInputHandles(HANDLE_PTR* keyboard, HANDLE_PTR* mouse, HAN
 #ifdef WRDS_NO_INPUT_DEVICES
     session = kNoSession;
 #endif
+    if (session != input_session_) {
+        // Another session's are no use here, and their read handles are
+        // TermService's already: handing them over again, it gives up on
+        // the reconnect.
+        input_.reset();
+        input_session_ = session;
+    }
     if (!input_ && session != kNoSession) {
         auto devices = std::make_unique<InputDevices>();
         std::wstring error;

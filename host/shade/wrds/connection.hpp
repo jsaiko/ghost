@@ -154,8 +154,11 @@ private:
     // The session TermService created for this connection (NotifySessionId).
     static constexpr unsigned long kNoSession = ~0ul;
     std::atomic<unsigned long> session_id_{kNoSession};
-    // Its keyboard and mouse, from GetInputHandles on.
+    // Its keyboard and mouse, from GetInputHandles on, and the session they
+    // were made for: reconnecting someone, TermService moves the connection
+    // to their old session and asks again, for that session's.
     std::unique_ptr<InputDevices> input_;
+    unsigned long input_session_ = kNoSession;
     // The session's ghost-idd device (OnDriverLoad), and the size it should
     // be: CONNECT's, then each SIZE's. Both under idd_mutex_.
     std::mutex idd_mutex_;
