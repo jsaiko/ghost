@@ -390,6 +390,7 @@ HRESULT Connection::LogonNotify(HANDLE_PTR token, WCHAR* user, WCHAR* domain, WR
     (void)settings;
     // TermService is done with the password.
     request_.wipe();
+    logged_on_ = true;
     ULONG id = session ? session->SessionId : ULONG(-1);
     trace(L"LogonNotify: %s\\%s in session %lu", domain ? domain : L"", user ? user : L"", id);
     FrameWriter f(kLoggedOn);
@@ -585,6 +586,21 @@ HRESULT Connection::RedirectMessage(LPCWSTR caption, LPCWSTR message, UINT type,
                                     WRDS_LOGON_ERROR_REDIRECTOR_RESPONSE* response)
 {
     trace(L"LogonUI message (type %u): %s: %s", type, caption ? caption : L"", message ? message : L"");
+    // An error before the user is signed in ("The requested session access
+    // is denied" for someone the WinStation won't take): nobody sees the
+    // session's LogonUI, so pass it to shade.exe, which ends the sign-in
+    // with it, and dismiss it, rather than leave it up until TermService
+    // gives up 30 seconds later.
+    const bool error = (type & MB_ICONMASK) == MB_ICONERROR;
+    if (error && !logged_on_) {
+        FrameWriter f(kFailed);
+        f.u32(static_cast<uint32_t>(E_ACCESSDENIED)).str(message && *message ? message : L"logon refused");
+        link_->send(f);
+        if (response) {
+            *response = WRDS_LOGON_ERR_HANDLED_DONT_SHOW;
+        }
+        return S_OK;
+    }
     if (response) {
         *response = WRDS_LOGON_ERR_NOT_HANDLED;
     }

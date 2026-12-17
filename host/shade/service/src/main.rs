@@ -218,6 +218,10 @@ fn server_config(cert: &cert::HostCert) -> Result<quinn::ServerConfig> {
     transport.max_concurrent_uni_streams(0u32.into());
     transport.datagram_receive_buffer_size(None);
     transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
+    // Nothing crosses the lobby while Windows signs a user in, which can
+    // take a minute or more (a first sign-in makes their profile): ping, so
+    // neither end calls the connection idle meanwhile.
+    transport.keep_alive_interval(Some(Duration::from_secs(10)));
     config.transport_config(Arc::new(transport));
     Ok(config)
 }

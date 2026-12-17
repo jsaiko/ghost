@@ -16,6 +16,7 @@
 #include <windows.h>
 #include <wtsprotocol.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -146,6 +147,8 @@ private:
     ClientRequest request_;
     unsigned id_;
     HANDLE closed_;
+    // Whether LogonNotify came: until then a LogonUI error ends the sign-in.
+    std::atomic<bool> logged_on_{false};
     // The session's ghost-idd device (OnDriverLoad), and the size it should
     // be: CONNECT's, then each SIZE's. Both under idd_mutex_.
     std::mutex idd_mutex_;

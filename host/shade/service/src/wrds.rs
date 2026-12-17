@@ -444,22 +444,25 @@ const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(180);
 /// the session connected for as long as it's open, and the session's id.
 pub async fn sign_in(request: &ConnectRequest) -> Result<(Link, u32)> {
     let mut link = Link::connect(request).await?;
-    let mut failure = None;
     let wait = async {
         loop {
             match link.next_event().await? {
                 Some(Event::LoggedOn { session_id, .. }) => return Ok(session_id),
                 Some(Event::Trace(text)) => tracing::debug!("signing in {}: {text}", request.user),
                 Some(Event::SessionId(id)) => tracing::info!("signing in {}: TermService created session {id}", request.user),
-                Some(Event::Failed { hresult, text }) => failure = Some(format!("{text} (0x{hresult:08x})")),
+                // Before sign-in, a failure is the end: Windows refused (a
+                // logon error ghost-wrds passed on, "access is denied" and
+                // the like). Dropping the link disconnects what's left.
+                Some(Event::Failed { hresult, text }) => {
+                    bail!("Windows refused the session: {text} (0x{hresult:08x})")
+                }
                 // Reconnecting someone, TermService signs them in to a new
                 // session, disconnects the connection from it and moves it
                 // to their old one: only Closed is the end.
                 Some(Event::Disconnected) => {}
-                Some(Event::Closed) | None => match failure.take() {
-                    Some(why) => bail!("Windows refused the session: {why}"),
-                    None => bail!("Windows closed the connection before signing {} in", request.user),
-                },
+                Some(Event::Closed) | None => {
+                    bail!("Windows closed the connection before signing {} in", request.user)
+                }
             }
         }
     };
