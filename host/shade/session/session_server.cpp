@@ -350,7 +350,9 @@ void SessionServer::on_control(const gs::ControlEnvelope &env) {
 		request_size(env.resolution_change().display());
 		send_displays_changed();
 	} else if (env.has_logout_request()) {
-		SHADE_LOG_INFO("the viewer asked to log out; not supported by a directly started session");
+		if (hooks_.logout_requested) {
+			hooks_.logout_requested();
+		}
 	}
 	// Anything else is ignored (§7.1).
 }

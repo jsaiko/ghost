@@ -351,6 +351,7 @@ impl Sessions {
         let this = self.clone();
         let s = session.clone();
         tokio::spawn(async move {
+            let mut logout = false;
             loop {
                 match read_frame::<SessionToService, _>(&mut stdout, 64 * 1024).await {
                     Ok(SessionToService { msg: Some(session_to_service::Msg::Viewer(v)) }) => {
@@ -378,11 +379,32 @@ impl Sessions {
                             ),
                         }
                     }
+                    Ok(SessionToService { msg: Some(session_to_service::Msg::Logout(_)) }) => {
+                        tracing::info!("session {}: the viewer asked to end it", s.id);
+                        logout = true;
+                    }
                     Ok(_) => {}
                     Err(_) => break,
                 }
             }
             let code = process.wait().await;
+            // A logoff happens under the account's lock, held until the
+            // session is gone from the map: a sign-in that comes in
+            // meanwhile waits for it, rather than reattaching to this
+            // session or starting one in the Windows session being logged off.
+            let lock = this.lock_for(&s.account.sid);
+            let _held = if logout { Some(lock.lock().await) } else { None };
+            if logout {
+                match s.windows_session {
+                    Some(id) => match launch::log_off(id) {
+                        Ok(()) => tracing::info!("session {}: logged off Windows session {id}", s.id),
+                        Err(e) => tracing::warn!("session {}: {e:#}", s.id),
+                    },
+                    // Under `shade serve` it runs in this process's own
+                    // Windows session, which isn't the viewer's to end.
+                    None => tracing::info!("session {}: not logging off under shade serve", s.id),
+                }
+            }
             s.alive.store(false, Ordering::SeqCst);
             s.windows_connection.lock().unwrap().take();
             {

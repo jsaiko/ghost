@@ -267,6 +267,21 @@ int main(int argc, char **argv) {
 			service->send(msg);
 		}
 	};
+	hooks.logout_requested = [&] {
+		// The service logs the Windows session off once this process has
+		// closed the viewer (SESSION_ENDED) and exited. Started by hand,
+		// it runs in the Windows session of whoever started it, which is
+		// not the viewer's to end.
+		if (!service) {
+			SHADE_LOG_INFO("the viewer asked to log out; not supported by a directly started session");
+			return;
+		}
+		SHADE_LOG_INFO("the viewer asked to log out; ending the session");
+		shade::control::SessionToService msg;
+		msg.mutable_logout();
+		service->send(msg);
+		g_stop = true;
+	};
 	hooks.output_size = [&](int *w, int *h, uint32_t *refresh_mhz) {
 		pipeline.output_size(w, h);
 		*refresh_mhz = (uint32_t)fps * 1000;

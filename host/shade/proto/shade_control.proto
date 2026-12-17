@@ -35,6 +35,7 @@ message SessionToService {
     SessionFailed failed = 2;   // the answer to SessionInit, on failure; then it exits
     ViewerChanged viewer = 3;   // a viewer attached or left
     SessionResize resize = 4;   // the viewer wants the session this size
+    SessionLogout logout = 5;   // the viewer asked to end the session; then it exits
   }
 }
 
@@ -61,3 +62,9 @@ message SessionResize {
   uint32 height = 2;
   uint32 refresh_mhz = 3;  // 0: unchanged
 }
+
+// The viewer sent LogoutRequest (gdp-spec.md §7.10): end the desktop
+// session, not just the connection. The session process closes its viewer
+// with SESSION_ENDED and exits; when it has, the service logs its Windows
+// session off.
+message SessionLogout {}

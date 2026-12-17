@@ -64,6 +64,10 @@ public:
 		// or a ResolutionChange), already checked against §7.2. If the
 		// output does change, the frames say so (send_video_frame).
 		std::function<void(uint32_t width, uint32_t height, uint32_t refresh_mhz)> resize_requested;
+		// The viewer sent LogoutRequest (§7.10): end the desktop session.
+		// Ending it closes the viewer with SESSION_ENDED, which is the
+		// request's only answer.
+		std::function<void()> logout_requested;
 	};
 
 	SessionServer(Config config, Hooks hooks);

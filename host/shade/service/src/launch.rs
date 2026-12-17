@@ -29,8 +29,8 @@ use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::RemoteDesktop::{
-    WTSActive, WTSEnumerateSessionsW, WTSFreeMemory, WTSQueryUserToken, WTS_CURRENT_SERVER_HANDLE,
-    WTS_SESSION_INFOW,
+    WTSActive, WTSEnumerateSessionsW, WTSFreeMemory, WTSLogoffSession, WTSQueryUserToken,
+    WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessAsUserW, DeleteProcThreadAttributeList, GetExitCodeProcess, InitializeProcThreadAttributeList,
@@ -249,6 +249,15 @@ pub fn session_active(id: u32) -> bool {
     let active = sessions.iter().any(|s| s.SessionId == id && s.State == WTSActive);
     unsafe { WTSFreeMemory(infos.cast()) };
     active
+}
+
+/// Logs Windows session `id` off, as its user signing out would; returns
+/// once Windows has started to.
+pub fn log_off(id: u32) -> Result<()> {
+    if unsafe { WTSLogoffSession(WTS_CURRENT_SERVER_HANDLE, id, 0) } == 0 {
+        bail!("cannot log off Windows session {id}: {}", std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Whether the account has a connected interactive Windows session here.
