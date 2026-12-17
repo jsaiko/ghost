@@ -42,6 +42,15 @@ add_custom_command(
 add_library(shade_token STATIC session/token.cpp)
 target_link_libraries(shade_token PUBLIC shade_common OpenSSL::Crypto)
 
+# Lossless refinement's host side (session/refine/), on its own so the test
+# links it without the rest.
+add_library(shade_refine STATIC
+  session/refine/refiner.cpp
+  session/refine/tile_source.cpp
+  session/refine/tile_tracker.cpp
+)
+target_link_libraries(shade_refine PUBLIC shade_common gdp)
+
 add_executable(shade-session
   session/main.cpp
   session/service_channel.cpp
@@ -63,6 +72,7 @@ target_include_directories(shade-session PRIVATE "${X264_INCLUDE_DIR}" "${SHADE_
 target_link_libraries(shade-session PRIVATE
   shade_common
   shade_token
+  shade_refine
   gdp
   OpenSSL::Crypto
   "${X264_LIBRARY}"
@@ -78,6 +88,10 @@ target_link_libraries(shade-probe PRIVATE shade_common gdp)
 add_executable(shade_token_test tests/token_test.cpp)
 target_link_libraries(shade_token_test PRIVATE shade_token)
 add_test(NAME shade_token_test COMMAND shade_token_test)
+
+add_executable(shade_refine_test tests/refine_test.cpp)
+target_link_libraries(shade_refine_test PRIVATE shade_refine)
+add_test(NAME shade_refine_test COMMAND shade_refine_test)
 
 # ghost-wrds.dll, the RDS protocol provider (wrds/dllmain.cpp). It loads
 # into TermService's svchost, so it takes nothing from shade_common or

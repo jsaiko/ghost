@@ -15,6 +15,7 @@
 #include "common/win_util.hpp"
 #include "gdp/clock.hpp"
 #include "gdp/error_codes.hpp"
+#include "gdp/refine.hpp"
 #include "gdp/version.hpp"
 #include "session.pb.h"
 #include "session/audio/audio_pipeline.hpp"
@@ -358,6 +359,10 @@ int main(int argc, char **argv) {
 		}
 	}
 
+	// Lossless refinement (gdp-spec.md §7.8): every frame is read back for
+	// x264 anyway, so the layer costs a hash per tile and the tiles it sends.
+	sc.capabilities.push_back(gdp::kCapabilityRefine);
+
 	// Text copied either side (gdp-spec.md §7.9), offered only if this can
 	// watch the session's clipboard.
 	shade::WinClipboard clipboard;
@@ -376,19 +381,25 @@ int main(int argc, char **argv) {
 		}
 	};
 	shade::SessionServer::Hooks hooks;
-	hooks.viewer_attached = [&](bool bt709) {
+	hooks.viewer_attached = [&](const shade::SessionServer::ViewerTerms &terms) {
 		injector.set_output_rect(pipeline.output_rect());
-		pipeline.set_active(true, bt709 ? shade::YuvMatrix::Bt709 : shade::YuvMatrix::Bt601);
+		shade::VideoPipeline::ViewerTerms video;
+		video.matrix = terms.bt709 ? shade::YuvMatrix::Bt709 : shade::YuvMatrix::Bt601;
+		video.refine = terms.refine;
+		video.network_profile = terms.network_profile;
+		pipeline.set_active(true, video);
 		audio.set_encoding(true);
 		report_viewer(true);
 	};
 	hooks.viewer_detached = [&] {
-		pipeline.set_active(false, shade::YuvMatrix::Bt601);
+		pipeline.set_active(false);
 		audio.set_encoding(false);
 		injector.release_all();
 		report_viewer(false);
 	};
 	hooks.keyframe_requested = [&] { pipeline.request_keyframe(); };
+	hooks.refine_paused = [&](bool paused) { pipeline.set_refine_paused(paused); };
+	hooks.frames_lost = [&](const std::vector<uint64_t> &seqs, bool unknown) { pipeline.frames_lost(seqs, unknown); };
 	hooks.resize_requested = [&](uint32_t w, uint32_t h, uint32_t refresh_mhz) {
 		// Only the service can resize the Windows session, and only one it
 		// had TermService create; started by hand, the output stays as is.
@@ -516,7 +527,8 @@ int main(int argc, char **argv) {
 		while (pipeline.pop(&ev)) {
 			switch (ev.kind) {
 			case shade::PipelineEvent::Kind::kVideo:
-				server.send_video_frame(ev.data, ev.keyframe, ev.capture_us, ev.width, ev.height);
+				server.send_video_frame(ev.data, ev.keyframe, ev.capture_us, ev.width, ev.height, ev.seq,
+					ev.layer_only);
 				injector.set_output_rect(pipeline.output_rect());
 				break;
 			case shade::PipelineEvent::Kind::kCursorShape:

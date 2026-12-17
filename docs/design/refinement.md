@@ -11,7 +11,9 @@ overlay plane over the decoded video
 stays exact until the host says it changed.
 
 Code: `host/wraith/src/encode/refine/`. The tile policy is explained in
-detail at the top of `tile_tracker.hpp`.
+detail at the top of `tile_tracker.hpp`. shade, the Windows host, has
+its own implementation of the same policy (`host/shade/session/refine/`,
+below).
 
 ## Shape
 
@@ -147,6 +149,34 @@ and the pixels of the rects it sends.
   `(literal ^ x) * k` wrongly.
 - Zstd (level 3) costs 0.3–0.6 ms per MiB of tiles. An idle pump tick
   hashes nothing.
+
+## shade
+
+shade-session implements the same policy independently
+(`host/shade/session/refine/`): the same tiles, settle times, damage
+rule, caps, budget, idle pump, pause and loss repair, and the same
+container from libgdp. What differs is the result of differences in its
+pipeline:
+
+- **Beside the encoder, not around it.** x264 is tuned for one access
+  unit out per frame in, so `VideoPipeline` builds a frame's layer,
+  encodes the frame, and wraps that access unit with it (`Refiner`).
+  None of the push ordering, pts matching or expiry above is needed.
+- **Payload numbers, not pts.** The pipeline numbers every payload,
+  layer-only ones included, and `SessionServer` maps the frame ids in a
+  loss report back to those numbers. A lost layer-only frame repairs its
+  layer but asks for no keyframe: it broke no reference. A payload the
+  pipeline's queue drops is repaired the same way.
+- **Damage** is Desktop Duplication's dirty and move rects (both ends of
+  a move), accumulated over the captures between two encodes. GDI
+  capture has none, so the hash alone decides.
+- **Cost.** Every frame is read back for x264 anyway, so the layer costs
+  the hash (single-threaded) and the tiles it sends. Frame reads go
+  through a `TileSource`, as wraith's do, so a hardware encoder's
+  session could hash the captured texture on the GPU and copy back only
+  the rects it sends.
+- **Fixed policy.** No config file yet: 50% of the bitrate, 500 ms
+  burst, and settle times chosen by the hello's network profile.
 
 ## Limitations
 

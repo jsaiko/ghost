@@ -21,6 +21,10 @@ constexpr size_t kMaxQueuedVideo = 4;
 constexpr int kReopenDelayMs = 500;
 // How often a pipeline fallen back to GDI tries Desktop Duplication again.
 constexpr int64_t kDuplicationRetryUs = 2'000'000;
+// How often the idle pump sends the refinement tiles that have settled while
+// the desktop is still: one 60 Hz frame. The settle time is measured in
+// time, so this only bounds how late a due tile goes out.
+constexpr int64_t kPumpIntervalUs = 16'667;
 
 } // namespace
 
@@ -46,6 +50,7 @@ bool VideoPipeline::open_source(std::string *error) {
 		}
 		source_ = std::move(gdi);
 	}
+	forget_pump_frame();
 	std::lock_guard<std::mutex> lock(mutex_);
 	out_width_ = source_->width() & ~1;
 	out_height_ = source_->height() & ~1;
@@ -70,6 +75,7 @@ void VideoPipeline::retry_duplication() {
 		return;
 	}
 	source_ = std::move(dxgi);
+	forget_pump_frame();
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		out_width_ = source_->width() & ~1;
@@ -110,15 +116,55 @@ void VideoPipeline::stop() {
 	}
 }
 
-void VideoPipeline::set_active(bool active, YuvMatrix matrix) {
+void VideoPipeline::set_active(bool active, const ViewerTerms &terms) {
 	std::lock_guard<std::mutex> lock(mutex_);
 	active_ = active;
-	matrix_ = matrix;
+	terms_ = terms;
 	activated_ = active;
+	// A new viewer starts unpaused, with nothing lost (§7.8).
+	pause_request_ = -1;
+	lost_seqs_.clear();
+	lost_unknown_ = false;
 	if (!active) {
 		queue_.clear();
 	}
 	wake_.notify_all();
+}
+
+void VideoPipeline::set_refine_paused(bool paused) {
+	std::lock_guard<std::mutex> lock(mutex_);
+	pause_request_ = paused ? 1 : 0;
+}
+
+void VideoPipeline::frames_lost(const std::vector<uint64_t> &seqs, bool unknown) {
+	std::lock_guard<std::mutex> lock(mutex_);
+	lost_seqs_.insert(lost_seqs_.end(), seqs.begin(), seqs.end());
+	lost_unknown_ = lost_unknown_ || unknown;
+}
+
+void VideoPipeline::apply_refine_requests() {
+	int pause = -1;
+	std::vector<uint64_t> lost;
+	bool unknown = false;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		std::swap(pause, pause_request_);
+		lost.swap(lost_seqs_);
+		std::swap(unknown, lost_unknown_);
+	}
+	if (!refine_) {
+		return;
+	}
+	if (!lost.empty() || unknown) {
+		refiner_.frames_lost(lost, unknown);
+	}
+	if (pause >= 0) {
+		refiner_.set_paused(pause != 0);
+		// The switch takes effect with the next frame, which a still
+		// desktop wouldn't send: encode the picture again. No keyframe --
+		// the plane is independent of the video.
+		refresh_requested_ = true;
+	}
 }
 
 void VideoPipeline::output_size(int *width, int *height) const {
@@ -148,6 +194,8 @@ bool VideoPipeline::pop(PipelineEvent *out) {
 }
 
 void VideoPipeline::push(PipelineEvent &&ev) {
+	bool dropped = false;
+	uint64_t dropped_seq = 0;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		if (!active_) {
@@ -159,14 +207,21 @@ void VideoPipeline::push(PipelineEvent &&ev) {
 			if (video >= kMaxQueuedVideo) {
 				auto oldest = std::find_if(queue_.begin(), queue_.end(),
 					[](const PipelineEvent &e) { return e.kind == PipelineEvent::Kind::kVideo; });
+				if (!oldest->layer_only) {
+					// What follows a dropped frame can't be decoded until a keyframe.
+					keyframe_requested_ = true;
+				}
+				dropped = true;
+				dropped_seq = oldest->seq;
 				queue_.erase(oldest);
-				// What follows a dropped frame can't be decoded until a keyframe.
-				keyframe_requested_ = true;
 			}
 		}
 		queue_.push_back(std::move(ev));
 	}
 	SetEvent(event_);
+	if (dropped && refine_) {
+		refiner_.frames_lost({dropped_seq}, false); // its layer never reached the viewer
+	}
 }
 
 void VideoPipeline::encode_and_push(bool force_keyframe) {
@@ -175,7 +230,7 @@ void VideoPipeline::encode_and_push(bool force_keyframe) {
 	YuvMatrix matrix;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
-		matrix = matrix_;
+		matrix = terms_.matrix;
 		out_width_ = w;
 		out_height_ = h;
 		out_rect_ = source_->output_rect();
@@ -191,22 +246,58 @@ void VideoPipeline::encode_and_push(bool force_keyframe) {
 		encoder_.set_bitrate(bitrate);
 		applied_bitrate_ = bitrate;
 	}
+	// What was repainted since the last frame, whether or not it's used: it
+	// mustn't run on into the next.
+	bool damage_known = source_->take_damage(&damage_);
+	if (refine_) {
+		if (!refiner_.is_open() || refiner_.width() != (uint32_t)w || refiner_.height() != (uint32_t)h) {
+			// A new viewer or a new size: a new grid, and a reset.
+			refiner_.open((uint32_t)w, (uint32_t)h, Refiner::policy_for(network_profile_), bitrate);
+		}
+		refiner_.set_bitrate(bitrate);
+		CpuTileSource tiles(source_->image(), (uint32_t)w, (uint32_t)h, (uint32_t)source_->stride());
+		refiner_.build(tiles, damage_known ? &damage_ : nullptr);
+		pump_valid_ = true;
+	}
 	int64_t capture_us = (int64_t)gdp::monotonic_us();
 	bool keyframe = false;
 	if (!encoder_.encode(source_->image(), source_->stride(), force_keyframe, &encoded_, &keyframe)) {
+		refiner_.drop();
 		encoder_.close();
 		return;
 	}
 	if (encoded_.empty()) {
+		refiner_.drop();
 		return;
 	}
 	PipelineEvent ev;
 	ev.kind = PipelineEvent::Kind::kVideo;
-	ev.data = encoded_;
+	ev.seq = next_seq_++;
+	if (!refine_) {
+		ev.data = encoded_;
+	} else if (!refiner_.wrap(encoded_.data(), encoded_.size(), ev.seq, &ev.data)) {
+		return;
+	}
 	ev.keyframe = keyframe;
 	ev.capture_us = capture_us;
 	ev.width = w;
 	ev.height = h;
+	push(std::move(ev));
+}
+
+void VideoPipeline::pump_refinement() {
+	PipelineEvent ev;
+	ev.kind = PipelineEvent::Kind::kVideo;
+	ev.seq = next_seq_;
+	CpuTileSource tiles(source_->image(), refiner_.width(), refiner_.height(), (uint32_t)source_->stride());
+	if (!refiner_.pump(tiles, ev.seq, &ev.data)) {
+		return;
+	}
+	next_seq_++;
+	ev.layer_only = true;
+	ev.capture_us = (int64_t)gdp::monotonic_us();
+	ev.width = (int)refiner_.width();
+	ev.height = (int)refiner_.height();
 	push(std::move(ev));
 }
 
@@ -217,6 +308,7 @@ void VideoPipeline::run() {
 
 	while (running_) {
 		bool activated = false;
+		ViewerTerms terms;
 		{
 			std::unique_lock<std::mutex> lock(mutex_);
 			wake_.wait(lock, [&] { return !running_ || active_; });
@@ -225,8 +317,17 @@ void VideoPipeline::run() {
 			}
 			activated = activated_;
 			activated_ = false;
+			terms = terms_;
 		}
 
+		if (activated) {
+			// A new viewer: its own refinement, started over at its first
+			// frame.
+			refine_ = terms.refine;
+			network_profile_ = terms.network_profile;
+			refiner_ = Refiner{};
+			refresh_requested_ = false;
+		}
 		if (activated || !source_) {
 			// A fresh source: Desktop Duplication's first frame is the whole
 			// desktop, which the new viewer's keyframe needs.
@@ -250,13 +351,18 @@ void VideoPipeline::run() {
 		}
 
 		retry_duplication();
+		apply_refine_requests();
 
 		int64_t now = (int64_t)gdp::monotonic_us();
-		int wait_ms = dirty || keyframe_requested_ ? (int)std::max<int64_t>(0, (next_due_us - now) / 1000)
-												   : 50;
+		bool encode_wanted = dirty || keyframe_requested_ || refresh_requested_;
+		int wait_ms = encode_wanted ? (int)std::max<int64_t>(0, (next_due_us - now) / 1000) : 50;
 		if (std::string(source_->name()) == "gdi") {
 			// GDI is polled: once per frame interval.
 			wait_ms = (int)std::max<int64_t>(1, (next_due_us - now) / 1000);
+		}
+		bool pump_wanted = refine_ && pump_valid_ && !encode_wanted && refiner_.has_pending_work();
+		if (pump_wanted) {
+			wait_ms = std::min(wait_ms, (int)std::max<int64_t>(0, (next_pump_us_ - now) / 1000));
 		}
 
 		CaptureResult r;
@@ -297,15 +403,22 @@ void VideoPipeline::run() {
 		}
 		if (r.new_image) {
 			dirty = true;
+			forget_pump_frame(); // until it's encoded
 		}
 
 		now = (int64_t)gdp::monotonic_us();
 		bool want_keyframe = keyframe_requested_;
-		if ((dirty || want_keyframe) && source_->has_image() && now >= next_due_us) {
+		if ((dirty || want_keyframe || refresh_requested_) && source_->has_image() && now >= next_due_us) {
 			keyframe_requested_ = false;
+			refresh_requested_ = false;
 			encode_and_push(want_keyframe);
 			dirty = false;
 			next_due_us = now + interval_us;
+			next_pump_us_ = now + kPumpIntervalUs;
+		} else if (refine_ && pump_valid_ && !dirty && now >= next_pump_us_ && refiner_.has_pending_work()) {
+			// Still: nothing to encode, but tiles are settling.
+			pump_refinement();
+			next_pump_us_ = now + kPumpIntervalUs;
 		}
 	}
 	encoder_.close();

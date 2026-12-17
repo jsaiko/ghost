@@ -8,6 +8,7 @@
 #include "gdp/datagram.hpp"
 #include "gdp/error_codes.hpp"
 #include "gdp/negotiation.hpp"
+#include "gdp/refine.hpp"
 #include "gdp/version.hpp"
 #include "session.pb.h"
 
@@ -260,6 +261,7 @@ void SessionServer::accept_viewer(Pending *p, const gs::SessionHello &hello, con
 	v->bt709 = gdp::has_capability(caps, gdp::kCapabilityColor);
 	v->clipboard = gdp::has_capability(caps, gdp::kCapabilityClipboard);
 	v->microphone = config_.microphone && gdp::has_capability(caps, gdp::kCapabilityMicrophone);
+	v->refine = gdp::has_capability(caps, gdp::kCapabilityRefine);
 
 	int width = 0;
 	int height = 0;
@@ -293,7 +295,7 @@ void SessionServer::accept_viewer(Pending *p, const gs::SessionHello &hello, con
 	}
 	accept->set_network_profile(hello.network_profile());
 	accept->set_via_gateway(hello.via_gateway());
-	accept->set_encoder(config_.encoder_name);
+	accept->set_encoder(v->refine ? config_.encoder_name + "+refine" : config_.encoder_name);
 	accept->set_host_user(config_.host_user);
 	accept->set_host_name(config_.host_name);
 	if (config_.audio) {
@@ -337,7 +339,11 @@ void SessionServer::accept_viewer(Pending *p, const gs::SessionHello &hello, con
 		send_clipboard(hooks_.clipboard_text());
 	}
 	if (hooks_.viewer_attached) {
-		hooks_.viewer_attached(v->bt709);
+		ViewerTerms terms;
+		terms.bt709 = v->bt709;
+		terms.refine = v->refine;
+		terms.network_profile = (int)hello.network_profile();
+		hooks_.viewer_attached(terms);
 	}
 	// §6.2: the first display entry asks for a size, as a ResolutionChange.
 	if (hello.displays_size() > 0) {
@@ -415,6 +421,10 @@ void SessionServer::on_control(const gs::ControlEnvelope &env) {
 				hooks_.clipboard_received(c.data());
 			}
 		}
+	} else if (env.has_refine_pause()) {
+		if (viewer_->refine && hooks_.refine_paused) {
+			hooks_.refine_paused(env.refine_pause().paused());
+		}
 	} else if (env.has_logout_request()) {
 		if (hooks_.logout_requested) {
 			hooks_.logout_requested();
@@ -426,14 +436,57 @@ void SessionServer::on_control(const gs::ControlEnvelope &env) {
 void SessionServer::on_stats(const gs::StatsReport &stats) {
 	Viewer *v = viewer_.get();
 	for (const gs::StreamStats &s : stats.streams()) {
-		if (s.stream_id() != 0 || s.loss_bitmap() == 0) {
+		if (s.stream_id() != 0) {
 			continue;
 		}
-		// The newest frame the report calls lost: the lowest set bit.
+		// Bit i of the bitmap is frame (highest - i). Only the bits for
+		// frames past the last report's highest can be news.
+		const uint32_t highest = s.highest_frame_id_acked();
+		uint64_t new_loss = s.loss_bitmap();
+		if (v->have_stats) {
+			uint32_t advance = highest - v->last_highest_acked;
+			new_loss = advance >= 64 ? new_loss : new_loss & ((uint64_t{1} << advance) - 1);
+		}
+		v->have_stats = true;
+		v->last_highest_acked = highest;
+
+		// Refinement: each newly lost frame's layer is redone, at once --
+		// that costs only what the frame carried.
+		if (v->refine && new_loss != 0 && hooks_.frames_lost) {
+			std::vector<uint64_t> seqs;
+			bool unknown = false;
+			for (uint64_t bits = new_loss; bits != 0; bits &= bits - 1) {
+				unsigned long i = 0;
+				_BitScanForward64(&i, bits);
+				uint32_t frame_id = highest - (uint32_t)i;
+				const Viewer::SentFrame &sent = v->sent_frames[frame_id % Viewer::kSentFrames];
+				if (sent.valid && sent.frame_id == frame_id) {
+					seqs.push_back(sent.seq);
+				} else {
+					unknown = true;
+				}
+			}
+			hooks_.frames_lost(seqs, unknown);
+		}
+
+		// The video: the newest lost frame that carried any. A layer-only
+		// frame broke no reference.
+		uint64_t video_loss = s.loss_bitmap();
+		for (uint64_t bits = video_loss; bits != 0; bits &= bits - 1) {
+			unsigned long i = 0;
+			_BitScanForward64(&i, bits);
+			uint32_t frame_id = highest - (uint32_t)i;
+			const Viewer::SentFrame &sent = v->sent_frames[frame_id % Viewer::kSentFrames];
+			if (sent.valid && sent.frame_id == frame_id && sent.layer_only) {
+				video_loss &= ~(uint64_t{1} << i);
+			}
+		}
+		if (video_loss == 0) {
+			continue;
+		}
 		unsigned long bit = 0;
-		uint64_t bitmap = s.loss_bitmap();
-		_BitScanForward64(&bit, bitmap);
-		uint32_t newest = s.highest_frame_id_acked() - (uint32_t)bit;
+		_BitScanForward64(&bit, video_loss);
+		uint32_t newest = highest - (uint32_t)bit;
 		if (v->have_reported_loss && gdp::pts_diff(newest, v->newest_lost) <= 0) {
 			continue; // nothing newer than what was already repaired
 		}
@@ -544,7 +597,7 @@ void SessionServer::send_audio(const std::vector<uint8_t> &packet, int64_t captu
 }
 
 void SessionServer::send_video_frame(const std::vector<uint8_t> &data, bool keyframe, int64_t capture_us,
-	int width, int height) {
+	int width, int height, uint64_t seq, bool layer_only) {
 	if (!active() || viewer_->closed || data.empty()) {
 		return;
 	}
@@ -567,6 +620,7 @@ void SessionServer::send_video_frame(const std::vector<uint8_t> &data, bool keyf
 	// The capture time on the session clock (§11).
 	hdr.pts = v->clock.now_us() - (uint32_t)(held_us > 0 ? held_us : 0);
 	hdr.host_latency = gdp::VideoDatagramHeader::host_latency_from_us(held_us);
+	v->sent_frames[hdr.frame_id % Viewer::kSentFrames] = Viewer::SentFrame{hdr.frame_id, seq, layer_only, true};
 	size_t max_payload = gdp::slice_payload_for(v->conn->max_datagram_size());
 	bool sent = gdp::slice_video_frame(hdr, data.data(), data.size(), max_payload,
 		[v](const uint8_t *dg, size_t len) { return v->conn->send_datagram(dg, len); });

@@ -102,6 +102,8 @@ bool DxgiDuplicationSource::open(std::string *error) {
 		height_ = rect_.bottom - rect_.top;
 		image_.assign((size_t)width_ * height_ * 4, 0);
 		has_image_ = false;
+		damage_.clear();
+		damage_unknown_ = false;
 		reports_pointer_ = false;
 		cursor_poller_.reset();
 		SHADE_LOG_INFO("capturing %ls (%dx%d at %ld,%ld) on %ls with Desktop Duplication", c.desc.DeviceName,
@@ -159,6 +161,7 @@ FrameSource::Status DxgiDuplicationSource::capture(int timeout_ms, CaptureResult
 		ComPtr<ID3D11Texture2D> texture;
 		if (SUCCEEDED(resource.As(&texture)) && read_back(texture.Get())) {
 			result->new_image = true;
+			read_damage(info.TotalMetadataBufferSize);
 		}
 	}
 	if (info.LastMouseUpdateTime.QuadPart != 0) {
@@ -223,6 +226,43 @@ bool DxgiDuplicationSource::read_back(ID3D11Texture2D *texture) {
 	context_->Unmap(staging_.Get(), 0);
 	has_image_ = true;
 	return true;
+}
+
+// The rects cover every frame the desktop composed since the last one
+// acquired (AccumulatedFrames), in the output's pixels. A move rect's
+// destination is repainted, and its source may be exposed; both count.
+// Activity only: the tile hashes decide what changed, so a rect missed
+// here costs at most a tile settling early.
+void DxgiDuplicationSource::read_damage(UINT metadata_size) {
+	if (metadata_size == 0) {
+		return; // a new frame with nothing repainted (a pointer-only update)
+	}
+	metadata_buf_.resize(metadata_size);
+	UINT used = 0;
+	HRESULT hr = dup_->GetFrameMoveRects(metadata_size, (DXGI_OUTDUPL_MOVE_RECT *)metadata_buf_.data(), &used);
+	if (FAILED(hr)) {
+		SHADE_LOG_DEBUG("GetFrameMoveRects: %s", hresult_text(hr).c_str());
+		damage_unknown_ = true;
+		return;
+	}
+	auto add = [this](const RECT &r) { add_damage(DamageRect{r.left, r.top, r.right - r.left, r.bottom - r.top}); };
+	const auto *moves = (const DXGI_OUTDUPL_MOVE_RECT *)metadata_buf_.data();
+	for (UINT i = 0; i < used / sizeof(DXGI_OUTDUPL_MOVE_RECT); ++i) {
+		const RECT &dst = moves[i].DestinationRect;
+		add(dst);
+		add(RECT{moves[i].SourcePoint.x, moves[i].SourcePoint.y, moves[i].SourcePoint.x + (dst.right - dst.left),
+			moves[i].SourcePoint.y + (dst.bottom - dst.top)});
+	}
+	hr = dup_->GetFrameDirtyRects(metadata_size, (RECT *)metadata_buf_.data(), &used);
+	if (FAILED(hr)) {
+		SHADE_LOG_DEBUG("GetFrameDirtyRects: %s", hresult_text(hr).c_str());
+		damage_unknown_ = true;
+		return;
+	}
+	const auto *dirty = (const RECT *)metadata_buf_.data();
+	for (UINT i = 0; i < used / sizeof(RECT); ++i) {
+		add(dirty[i]);
+	}
 }
 
 void DxgiDuplicationSource::read_pointer_shape(UINT size) {

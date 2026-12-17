@@ -58,13 +58,25 @@ public:
 		std::optional<gdp::AudioFormat> microphone;
 	};
 
+	// What a viewer was accepted with.
+	struct ViewerTerms {
+		bool bt709 = false;      // "color" in effect
+		bool refine = false;     // "refine" in effect: every payload a §9.5 container
+		int network_profile = 0; // its hello's gdp::session::NetworkProfile
+	};
+
 	// What the session does with a viewer: the video pipeline and input.
 	struct Hooks {
-		// A viewer was accepted with these terms; `bt709` is whether "color"
-		// is in effect. Start capturing: the first frame must be a keyframe.
-		std::function<void(bool bt709)> viewer_attached;
+		// A viewer was accepted with these terms. Start capturing: the first
+		// frame must be a keyframe.
+		std::function<void(const ViewerTerms &terms)> viewer_attached;
 		std::function<void()> viewer_detached;
 		std::function<void()> keyframe_requested;
+		// With "refine" in effect (§7.8): the viewer's RefinePause, and the
+		// payloads it lost (send_video_frame's `seq`), whose layers must be
+		// redone; `unknown`, a lost frame too old to name.
+		std::function<void(bool paused)> refine_paused;
+		std::function<void(const std::vector<uint64_t> &seqs, bool unknown)> frames_lost;
 		// The output size the session reports; asked at accept time.
 		std::function<void(int *width, int *height, uint32_t *refresh_mhz)> output_size;
 		std::function<void(const gdp::session::InputEnvelope &)> input;
@@ -100,8 +112,11 @@ public:
 
 	// Sends one encoded frame (§9) on stream 0. A frame of a new size is
 	// announced with DisplaysChanged first (§7.2). No-op without a viewer.
+	// `seq` is the caller's number for it, handed back by frames_lost;
+	// `layer_only` is a refinement payload with no video (§9.5), whose loss
+	// needs no keyframe.
 	void send_video_frame(const std::vector<uint8_t> &data, bool keyframe, int64_t capture_us, int width,
-		int height);
+		int height, uint64_t seq = 0, bool layer_only = false);
 	void send_cursor_shape(const CursorImage &cursor);
 	// Sent only while the client moves the pointer relatively (§7.4).
 	void send_cursor_position(double x, double y);
@@ -147,6 +162,20 @@ private:
 		bool have_reported_loss = false;
 		uint32_t newest_lost = 0;
 		uint64_t last_repair_us = 0;
+		// The last report's highest_frame_id_acked: what is below it in the
+		// next report's bitmap was reported already.
+		bool have_stats = false;
+		uint32_t last_highest_acked = 0;
+		bool refine = false;
+		// The frames sent recently, by frame_id % kSentFrames.
+		struct SentFrame {
+			uint32_t frame_id = 0;
+			uint64_t seq = 0;
+			bool layer_only = false;
+			bool valid = false;
+		};
+		static constexpr size_t kSentFrames = 256;
+		std::vector<SentFrame> sent_frames = std::vector<SentFrame>(kSentFrames);
 		bool relative_pointer = false;
 		std::string client_name;
 		// ResolutionChanges passed on and not yet answered (§7.2): answered

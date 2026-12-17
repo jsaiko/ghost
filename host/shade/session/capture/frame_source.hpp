@@ -11,6 +11,8 @@
 // ghost-idd's swap chain instead; nothing above this interface changes.
 #pragma once
 
+#include "session/capture/damage.hpp"
+
 #include <windows.h>
 
 #include <cstdint>
@@ -64,12 +66,45 @@ public:
 	bool has_image() const { return has_image_; }
 	const CursorImage &cursor() const { return cursor_; }
 
+	// What was repainted since the last take_damage(), over every capture()
+	// in between, into `out`. False if that isn't known (GDI, or a frame
+	// whose rects couldn't be read); `out` is empty then.
+	bool take_damage(std::vector<DamageRect> *out) {
+		out->clear();
+		bool known = !damage_unknown_;
+		if (known) {
+			out->swap(damage_);
+		}
+		damage_.clear();
+		damage_unknown_ = !reports_damage();
+		return known;
+	}
+
 protected:
+	// Whether capture() reports damage at all.
+	virtual bool reports_damage() const { return false; }
+	// Adds to the damage, collapsing it to the whole frame past a few
+	// hundred rects: it is only ever read per 16 px tile.
+	void add_damage(const DamageRect &rect) {
+		if (damage_unknown_) {
+			return;
+		}
+		constexpr size_t kMaxDamageRects = 512;
+		if (damage_.size() >= kMaxDamageRects) {
+			damage_.assign(1, DamageRect{0, 0, width_, height_});
+			return;
+		}
+		damage_.push_back(rect);
+	}
+
 	int width_ = 0;
 	int height_ = 0;
 	bool has_image_ = false;
 	std::vector<uint8_t> image_;
 	CursorImage cursor_;
+	std::vector<DamageRect> damage_;
+	// Set until the next take_damage() when a frame's damage is unknown.
+	bool damage_unknown_ = true;
 };
 
 } // namespace shade

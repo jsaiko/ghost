@@ -266,6 +266,18 @@ What it does now:
   `-g`), pointer shape and position sent separately.
 - H.264 with x264 (software), keyframes on request and on reported loss.
 - `color` capability: BT.709 when the client offers it, BT.601 otherwise.
+- `refine` capability, lossless refinement (gdp-spec.md §7.8,
+  `session/refine/`): a still desktop converges to bit-exact while
+  moving content stays on the video. The policy is wraith's
+  (docs/design/refinement.md), written again for shade: 16 px tiles
+  hashed every frame, sent once they have been still for 80 ms (150 ms
+  on the internet profile, 250 ms mobile), Desktop Duplication's dirty
+  and move rects as activity, a bandwidth budget of half the bitrate,
+  layer-only payloads from an idle pump, lost layers repaired from
+  loss reports, and `RefinePause`. x264 needs every frame read back
+  anyway, so it costs a hash per tile and the tiles it sends; frame
+  reads go through `TileSource`, so a hardware encoder's session could
+  hash the texture on the GPU instead.
 - Keyboard (HID usages to scan codes, so the session's layout applies),
   absolute and relative pointer, buttons, wheel, through `SendInput`.
 - One viewer, take-over, the pending-connection rules of §6.3.
@@ -291,7 +303,7 @@ cmake -S . -B build-shade -G Ninja ^
   -DVCPKG_MANIFEST_DIR=%CD%\packaging\windows\shade ^
   -DVCPKG_TARGET_TRIPLET=x64-windows ^
   -DGHOST_BUILD_SHADE=ON -DGHOST_BUILD_CLIENT=OFF -DGHOST_BUILD_LAUNCHER=OFF
-cmake --build build-shade --target shade-session shade-probe ghost-wrds ghost-audio shade_token_test wrds_test
+cmake --build build-shade --target shade-session shade-probe ghost-wrds ghost-audio shade_token_test shade_refine_test wrds_test
 ctest --test-dir build-shade -R "shade|wrds"
 
 cd host\shade\service
@@ -322,4 +334,6 @@ shade-probe -h 127.0.0.1 -p 47100 -P FINGERPRINT -t SECRET -s 5 -o out.h264
 ```
 
 `shade-probe` prints what the session accepted, the frames it received
-and their rate, and writes the video as an Annex B `.h264` file.
+and their rate, and writes the video as an Annex B `.h264` file. With
+`-l` it offers lossless refinement and reports how much of the output
+the overlay plane ends up covering exactly; `-Z` adds a pause and resume.

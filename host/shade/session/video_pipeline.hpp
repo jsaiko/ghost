@@ -6,10 +6,16 @@
 // encodes a frame whenever the desktop changed (at most the frame rate),
 // and queues encoded frames and pointer updates for the network thread,
 // which sends them. With no viewer it captures nothing.
+//
+// With lossless refinement (refine/refiner.hpp) every frame's access unit
+// goes out in the refinement container with that frame's tile layer, and
+// while the desktop is still and tiles are still settling, an idle pump
+// sends layer-only payloads every kPumpIntervalUs.
 #pragma once
 
 #include "session/capture/frame_source.hpp"
 #include "session/encode/x264_encoder.hpp"
+#include "session/refine/refiner.hpp"
 
 #include <windows.h>
 
@@ -32,8 +38,12 @@ struct PipelineEvent {
 	};
 	Kind kind = Kind::kVideo;
 
-	// kVideo
+	// kVideo: one payload, numbered for loss repair (VideoPipeline::frames_lost).
+	// With refinement, a container (gdp-spec.md §9.5), and `layer_only`
+	// when it carries no video.
 	std::vector<uint8_t> data;
+	uint64_t seq = 0;
+	bool layer_only = false;
 	bool keyframe = false;
 	int64_t capture_us = 0; // gdp::monotonic_us()
 	int width = 0;          // the picture's size; a change means a new mode
@@ -63,11 +73,24 @@ public:
 	bool start(const Config &config, std::string *error);
 	void stop();
 
+	// What a viewer was accepted with.
+	struct ViewerTerms {
+		YuvMatrix matrix = YuvMatrix::Bt601;
+		bool refine = false;     // "refine" in effect: every payload a container
+		int network_profile = 0; // gdp::session::NetworkProfile, for refinement's policy
+	};
+
 	// A viewer attached (the first frame is then a keyframe, and the current
 	// pointer shape is queued) or left.
-	void set_active(bool active, YuvMatrix matrix);
+	void set_active(bool active, const ViewerTerms &terms = {});
 	void request_keyframe() { keyframe_requested_ = true; }
 	void set_bitrate(uint32_t bitrate_bps) { bitrate_bps_ = bitrate_bps; }
+	// The viewer's RefinePause (gdp-spec.md §7.8).
+	void set_refine_paused(bool paused);
+	// Payloads (PipelineEvent::seq) the viewer reports lost; `unknown`, a
+	// lost one whose seq isn't known any more. Their refinement layers are
+	// redone.
+	void frames_lost(const std::vector<uint64_t> &seqs, bool unknown);
 
 	// The size frames will have: the output's, cropped to even (4:2:0).
 	void output_size(int *width, int *height) const;
@@ -86,10 +109,28 @@ private:
 	void retry_duplication();
 	void push(PipelineEvent &&ev);
 	void encode_and_push(bool force_keyframe);
+	// Applies the network thread's pause and loss requests to refiner_.
+	void apply_refine_requests();
+	// An idle-pump tick: the tiles now due, as a layer-only payload.
+	void pump_refinement();
+	// The source's picture no longer is (or may not be) the frame last
+	// encoded, which the idle pump must be handed.
+	void forget_pump_frame() { pump_valid_ = false; }
 
 	Config config_;
 	std::unique_ptr<FrameSource> source_;
 	X264Encoder encoder_;
+	// Pipeline thread only.
+	Refiner refiner_;
+	bool refine_ = false;
+	int network_profile_ = 0;
+	uint64_t next_seq_ = 0;
+	// source_'s picture is exactly the frame last encoded, at refiner_'s size.
+	bool pump_valid_ = false;
+	int64_t next_pump_us_ = 0;
+	// Encode the picture again, unchanged: a pause switch rides on it.
+	bool refresh_requested_ = false;
+	std::vector<DamageRect> damage_;
 	std::thread thread_;
 	std::atomic<bool> running_{false};
 	std::atomic<bool> keyframe_requested_{false};
@@ -102,7 +143,11 @@ private:
 	std::condition_variable wake_;
 	bool active_ = false;
 	bool activated_ = false; // set_active(true) not yet acted on
-	YuvMatrix matrix_ = YuvMatrix::Bt601;
+	ViewerTerms terms_;
+	// Refinement requests from the network thread, for the pipeline's.
+	int pause_request_ = -1; // -1 none, else the paused state asked for
+	std::vector<uint64_t> lost_seqs_;
+	bool lost_unknown_ = false;
 	std::deque<PipelineEvent> queue_;
 	int out_width_ = 0;
 	int out_height_ = 0;

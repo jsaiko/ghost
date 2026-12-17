@@ -16,12 +16,15 @@
 // Options: -s SECONDS (default 5), -o FILE (default probe.h264), -m to move
 // the host's pointer to the middle of the output once, checking input, -r WxH
 // to ask for that size in the hello, -R WxH to ask for it halfway through
-// (ResolutionChange).
+// (ResolutionChange), -l to offer lossless refinement (gdp-spec.md §7.8) and
+// report how much of the output the overlay plane ends up covering exactly,
+// -Z (with -l) to pause refinement at half time and resume at three quarters.
 
 #include "gdp/clock.hpp"
 #include "gdp/datagram.hpp"
 #include "gdp/framing.hpp"
 #include "gdp/lobby_client.hpp"
+#include "gdp/refine.hpp"
 #include "gdp/transport.hpp"
 #include "gdp/version.hpp"
 #include "gdp/video_reassembler.hpp"
@@ -111,7 +114,8 @@ bool parse_size(const char *v, uint32_t *w, uint32_t *h) {
 	return v && sscanf_s(v, "%ux%u", w, h) == 2;
 }
 
-int run_session(const Target &target, int seconds, const std::string &out_path, bool move_pointer,
+int run_session(const Target &target, int seconds, const std::string &out_path, bool move_pointer, bool refine,
+	bool pause_refine,
 	const SizeRequests &sizes) {
 	FILE *out = nullptr;
 	if (fopen_s(&out, out_path.c_str(), "wb") != 0 || !out) {
@@ -135,6 +139,25 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 	// After a DisplaysChanged: report the next frame (§7.2: a keyframe).
 	bool report_next_frame = false;
 	bool sent_change = false;
+	// With -l: the overlay plane (§9.6), as which pixels are set, and what
+	// built it.
+	uint32_t out_width = 0, out_height = 0;
+	std::vector<uint8_t> plane;
+	uint32_t resets = 0, layer_only = 0, bad_containers = 0, clear_rects = 0, tile_rects = 0;
+	uint64_t tile_bytes = 0;
+	int pause_step = 0;
+	auto size_plane = [&](uint32_t w, uint32_t h) {
+		out_width = w;
+		out_height = h;
+		plane.assign((size_t)w * h, 0);
+	};
+	auto fill = [&](const gdp::RefineRect &r, uint8_t v) {
+		for (uint32_t y = r.y; y < (uint32_t)r.y + r.height && y < out_height; ++y) {
+			for (uint32_t x = r.x; x < (uint32_t)r.x + r.width && x < out_width; ++x) {
+				plane[(size_t)y * out_width + x] = v;
+			}
+		}
+	};
 
 	conn->on_state_changed = [&](gdp::ConnectionState st) {
 		if (st == gdp::ConnectionState::kConnected) {
@@ -154,6 +177,7 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 						accepted = true;
 						accept_us = gdp::monotonic_us();
 						const gs::DisplayDescriptor &d = a.outputs(0).display();
+						size_plane(d.width(), d.height());
 						printf("accepted: codec %s, %ux%u @ %.2f Hz, encoder %s, user %s on %s, caps:", a.codec().c_str(),
 							d.width(), d.height(), d.refresh_mhz() / 1000.0, a.encoder().c_str(), a.host_user().c_str(),
 							a.host_name().c_str());
@@ -177,6 +201,7 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 					} else if (env.has_displays_changed()) {
 						const gs::DisplayDescriptor &d = env.displays_changed().outputs(0).display();
 						printf("displays changed: %ux%u\n", d.width(), d.height());
+						size_plane(d.width(), d.height());
 						report_next_frame = true;
 					}
 					return true;
@@ -187,6 +212,9 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 			hello->set_token(target.token);
 			hello->add_codecs("h264");
 			hello->add_capabilities("color");
+			if (refine) {
+				hello->add_capabilities(gdp::kCapabilityRefine);
+			}
 			hello->add_decoders("software");
 			hello->set_client_name("shade-probe");
 			if (sizes.hello_width) {
@@ -212,11 +240,39 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 		if (!reassembler.push(hdr, payload, payload_len, &frame)) {
 			return;
 		}
+		highest = frame.frame_id;
+		have_highest = true;
+		const uint8_t *base = frame.data.data();
+		size_t base_len = frame.data.size();
+		if (refine) {
+			gdp::RefineLayer layer;
+			if (!gdp::refine_parse_frame(frame.data.data(), frame.data.size(), &base, &base_len, &layer)) {
+				bad_containers++;
+				return;
+			}
+			if (layer.reset) {
+				resets++;
+				std::fill(plane.begin(), plane.end(), uint8_t{0});
+			}
+			for (const gdp::RefineRect &r : layer.clears) {
+				fill(r, 0);
+			}
+			for (const gdp::RefineRect &r : layer.tiles) {
+				fill(r, 1);
+			}
+			clear_rects += (uint32_t)layer.clears.size();
+			tile_rects += (uint32_t)layer.tiles.size();
+			tile_bytes += layer.tile_pixels.size();
+			if (base_len == 0) {
+				layer_only++;
+				return; // no video
+			}
+		}
 		uint64_t now = gdp::monotonic_us();
 		if (!frames) {
 			first_frame_us = now;
 			printf("first frame %.1f ms after accept, keyframe=%d, %zu bytes\n", (now - accept_us) / 1000.0,
-				frame.keyframe, frame.data.size());
+				frame.keyframe, base_len);
 		}
 		if (report_next_frame) {
 			report_next_frame = false;
@@ -225,12 +281,10 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 		last_frame_us = now;
 		frames++;
 		keyframes += frame.keyframe ? 1 : 0;
-		video_bytes += frame.data.size();
-		highest = frame.frame_id;
-		have_highest = true;
+		video_bytes += base_len;
 		if (frame.keyframe || wrote_keyframe) {
 			wrote_keyframe = true;
-			fwrite(frame.data.data(), 1, frame.data.size(), out);
+			fwrite(base, 1, base_len, out);
 		}
 	};
 
@@ -248,6 +302,21 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 			env.mutable_resolution_change()->mutable_display()->set_height(sizes.change_height);
 			control->send_message(env);
 			printf("asked for %ux%u\n", sizes.change_width, sizes.change_height);
+		}
+		if (accepted && control && pause_refine && pause_step < 2 &&
+			now - start >= (uint64_t)seconds * (pause_step == 0 ? 500'000 : 750'000)) {
+			gs::ControlEnvelope env;
+			env.mutable_refine_pause()->set_paused(pause_step == 0);
+			control->send_message(env);
+			printf("refinement %s; the plane covers %.1f%% of the output\n", pause_step == 0 ? "paused" : "resumed",
+				[&] {
+					size_t set = 0;
+					for (uint8_t s : plane) {
+						set += s;
+					}
+					return plane.empty() ? 0.0 : 100.0 * (double)set / (double)plane.size();
+				}());
+			pause_step++;
 		}
 		if (accepted && control && now >= next_stats) {
 			next_stats = now + 250'000;
@@ -269,6 +338,16 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 		printf("received %u frames (%u keyframes), %.1f KiB, %.1f fps over %.1f s, %u cursor shapes, rtt %u us\n",
 			frames, keyframes, video_bytes / 1024.0, span > 0 ? (frames - 1) / span : 0.0, span, cursor_shapes,
 			conn->rtt_us());
+		if (refine) {
+			size_t set = 0;
+			for (uint8_t s : plane) {
+				set += s;
+			}
+			printf("refine: %u resets, %u layer-only frames, %u clear rects, %u tile rects, %.1f KiB of tile "
+				   "pixels, %u bad containers; the plane covers %.1f%% of the output\n",
+				resets, layer_only, clear_rects, tile_rects, tile_bytes / 1024.0, bad_containers,
+				plane.empty() ? 0.0 : 100.0 * (double)set / (double)plane.size());
+		}
 		printf("wrote %s\n", out_path.c_str());
 		exit_code = frames ? 0 : 1;
 	}
@@ -293,6 +372,8 @@ int main(int argc, char **argv) {
 	int seconds = 5;
 	std::string out_path = "probe.h264";
 	bool move_pointer = false;
+	bool refine = false;
+	bool pause_refine = false;
 	SizeRequests sizes;
 	for (int i = 1; i < argc; ++i) {
 		std::string a = argv[i];
@@ -315,6 +396,10 @@ int main(int argc, char **argv) {
 			seconds = atoi(v), ++i;
 		} else if (a == "-o" && v) {
 			out_path = v, ++i;
+		} else if (a == "-l") {
+			refine = true;
+		} else if (a == "-Z") {
+			pause_refine = true;
 		} else if (a == "-m") {
 			move_pointer = true;
 		} else if (a == "-r" && parse_size(v, &sizes.hello_width, &sizes.hello_height)) {
@@ -346,5 +431,9 @@ int main(int argc, char **argv) {
 		usage();
 		return 2;
 	}
-	return run_session(target, seconds, out_path, move_pointer, sizes);
+	if (pause_refine && !refine) {
+		usage();
+		return 2;
+	}
+	return run_session(target, seconds, out_path, move_pointer, refine, pause_refine, sizes);
 }

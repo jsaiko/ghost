@@ -25,7 +25,10 @@ public:
 	RECT output_rect() const override { return rect_; }
 
 private:
+	bool reports_damage() const override { return true; }
 	bool read_back(ID3D11Texture2D *texture);
+	// The frame's move and dirty rects, into the damage.
+	void read_damage(UINT metadata_size);
 	void read_pointer_shape(UINT size);
 
 	Microsoft::WRL::ComPtr<ID3D11Device> device_;
@@ -34,6 +37,7 @@ private:
 	Microsoft::WRL::ComPtr<ID3D11Texture2D> staging_;
 	RECT rect_{};
 	std::vector<uint8_t> shape_buf_;
+	std::vector<uint8_t> metadata_buf_;
 	// When the desktop was last asked to repaint while there was no image
 	// yet (capture()); 0 never.
 	ULONGLONG last_nudge_ms_ = 0;
