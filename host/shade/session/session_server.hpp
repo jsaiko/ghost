@@ -62,8 +62,9 @@ public:
 		std::function<void(const gdp::session::InputEnvelope &)> input;
 		// The viewer wants the output this size (its hello's first display,
 		// or a ResolutionChange), already checked against §7.2. If the
-		// output does change, the frames say so (send_video_frame).
-		std::function<void(uint32_t width, uint32_t height, uint32_t refresh_mhz)> resize_requested;
+		// output does change, the frames say so (send_video_frame). Returns
+		// whether it was passed on to something that may resize the output.
+		std::function<bool(uint32_t width, uint32_t height, uint32_t refresh_mhz)> resize_requested;
 		// The viewer sent LogoutRequest (§7.10): end the desktop session.
 		// Ending it closes the viewer with SESSION_ENDED, which is the
 		// request's only answer.
@@ -125,6 +126,10 @@ private:
 		uint64_t last_repair_us = 0;
 		bool relative_pointer = false;
 		std::string client_name;
+		// ResolutionChanges passed on and not yet answered (§7.2): answered
+		// by the frames' new size, or as they are at resize_answer_due_us.
+		uint32_t resize_answers_owed = 0;
+		uint64_t resize_answer_due_us = 0;
 	};
 
 	void on_new_connection(std::unique_ptr<gdp::Connection> conn);
@@ -135,8 +140,10 @@ private:
 	void on_stats(const gdp::session::StatsReport &stats);
 	void send_displays_changed();
 	// Passes a size the viewer asked for to resize_requested, if §7.2
-	// allows it and it isn't the size already.
-	void request_size(const gdp::session::DisplayDescriptor &d);
+	// allows it and it isn't the size already. Returns whether it did.
+	bool request_size(const gdp::session::DisplayDescriptor &d);
+	// Sends the DisplaysChanged still owed to ResolutionChanges.
+	void answer_resizes();
 	void send_control(const google::protobuf::MessageLite &env);
 	void detach_viewer(const char *why);
 	void enforce_pending_limits(const std::string &source);

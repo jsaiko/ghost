@@ -286,13 +286,15 @@ int main(int argc, char **argv) {
 	hooks.resize_requested = [&](uint32_t w, uint32_t h, uint32_t refresh_mhz) {
 		// Only the service can resize the Windows session, and only one it
 		// had TermService create; started by hand, the output stays as is.
-		if (service) {
-			shade::control::SessionToService msg;
-			msg.mutable_resize()->set_width(w);
-			msg.mutable_resize()->set_height(h);
-			msg.mutable_resize()->set_refresh_mhz(refresh_mhz);
-			service->send(msg);
+		if (!service) {
+			return false;
 		}
+		shade::control::SessionToService msg;
+		msg.mutable_resize()->set_width(w);
+		msg.mutable_resize()->set_height(h);
+		msg.mutable_resize()->set_refresh_mhz(refresh_mhz);
+		service->send(msg);
+		return true;
 	};
 	hooks.logout_requested = [&] {
 		// The service logs the Windows session off once this process has

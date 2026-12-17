@@ -27,6 +27,9 @@ constexpr size_t kMaxPending = 16;
 // The least time between two keyframes sent to repair loss (§7.5): a burst
 // of loss reports must not turn into a burst of keyframes.
 constexpr uint64_t kMinRepairIntervalUs = 250'000;
+// How long a ResolutionChange that was passed on waits for frames of the
+// new size before it is answered with the size as it is (§7.2).
+constexpr uint64_t kResizeAnswerUs = 3'000'000;
 
 } // namespace
 
@@ -150,6 +153,10 @@ void SessionServer::poll() {
 
 	if (viewer_ && viewer_->closed) {
 		detach_viewer(viewer_->conn ? viewer_->conn->shutdown_reason().c_str() : "closed");
+	}
+	if (viewer_ && viewer_->resize_answers_owed > 0 && now >= viewer_->resize_answer_due_us) {
+		SHADE_LOG_INFO("the output stayed %dx%d", viewer_->announced_width, viewer_->announced_height);
+		answer_resizes();
 	}
 }
 
@@ -343,12 +350,19 @@ void SessionServer::on_control(const gs::ControlEnvelope &env) {
 			hooks_.keyframe_requested();
 		}
 	} else if (env.has_resolution_change()) {
-		// §7.2: answered at once with the output as it is. A session whose
+		// §7.2: answered with the output as it is afterwards. A session whose
 		// Windows session can be resized (ghost-idd's) changes size a moment
-		// later, and the frames announce it with another DisplaysChanged;
-		// any other keeps its monitor's size.
-		request_size(env.resolution_change().display());
-		send_displays_changed();
+		// later, so a request passed on is answered by the frames of the new
+		// size (send_video_frame), or after kResizeAnswerUs without them;
+		// anything else is answered at once.
+		if (request_size(env.resolution_change().display())) {
+			viewer_->resize_answers_owed++;
+			viewer_->resize_answer_due_us = gdp::monotonic_us() + kResizeAnswerUs;
+		} else if (viewer_->resize_answers_owed > 0) {
+			viewer_->resize_answers_owed++; // in line behind the one being waited on
+		} else {
+			send_displays_changed();
+		}
 	} else if (env.has_logout_request()) {
 		if (hooks_.logout_requested) {
 			hooks_.logout_requested();
@@ -403,22 +417,26 @@ void SessionServer::on_input(const gs::InputEnvelope &env) {
 	}
 }
 
-void SessionServer::request_size(const gs::DisplayDescriptor &d) {
+bool SessionServer::request_size(const gs::DisplayDescriptor &d) {
 	const uint32_t w = d.width();
 	const uint32_t h = d.height();
 	if (w == 0 && h == 0) {
-		return; // no size asked for
+		return false; // no size asked for
 	}
 	if (w % 2 != 0 || h % 2 != 0 || w < 320 || h < 320 || w > 8192 || h > 8192) {
 		SHADE_LOG_INFO("viewer asked for %ux%u, which §7.2 refuses", w, h);
-		return;
+		return false;
 	}
 	if (viewer_ && (int)w == viewer_->announced_width && (int)h == viewer_->announced_height) {
-		return;
+		return false;
 	}
 	SHADE_LOG_INFO("viewer asked for %ux%u", w, h);
-	if (hooks_.resize_requested) {
-		hooks_.resize_requested(w, h, d.refresh_mhz());
+	return hooks_.resize_requested && hooks_.resize_requested(w, h, d.refresh_mhz());
+}
+
+void SessionServer::answer_resizes() {
+	for (; viewer_ && viewer_->resize_answers_owed > 0; viewer_->resize_answers_owed--) {
+		send_displays_changed();
 	}
 }
 
@@ -454,7 +472,11 @@ void SessionServer::send_video_frame(const std::vector<uint8_t> &data, bool keyf
 		v->announced_width = width;
 		v->announced_height = height;
 		SHADE_LOG_INFO("output is now %dx%d", width, height);
-		send_displays_changed();
+		if (v->resize_answers_owed > 0) {
+			answer_resizes();
+		} else {
+			send_displays_changed();
+		}
 	}
 	int64_t held_us = (int64_t)gdp::monotonic_us() - capture_us;
 	gdp::VideoDatagramHeader hdr;
