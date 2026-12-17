@@ -70,7 +70,7 @@ UmdfExtensions     = IddCx0102
 
 [Strings]
 Manufacturer      = "ghost"
-DeviceDesc        = "ghost Remote Display Adapter"
+DeviceDesc        = "Ghost Remote Display Adapter"
 DiskName          = "ghost-idd"
 WUDFRdDisplayName = "Windows Driver Frameworks - User-mode Driver Framework Reflector"
 REG_MULTI_SZ      = 0x00010000
