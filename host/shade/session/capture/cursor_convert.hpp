@@ -19,4 +19,21 @@ bool cursor_from_dxgi(const DXGI_OUTDUPL_POINTER_SHAPE_INFO &info, const uint8_t
 // An HCURSOR, rendered through GDI (the GDI capture path).
 bool cursor_from_hcursor(HCURSOR cursor, CursorImage *out);
 
+// The pointer as GetCursorInfo sees it, for sources that get no pointer
+// from the system: GDI capture, and Desktop Duplication of a remote
+// session's display, which leaves the pointer to the remoting protocol.
+class CursorPoller {
+public:
+	void reset();
+	// Fills in `result`'s cursor fields, and `*cursor` when the shape
+	// changed, with what changed since the last poll. `origin` is the
+	// output's top-left on the virtual desktop.
+	void poll(POINT origin, CursorImage *cursor, CaptureResult *result);
+
+private:
+	HCURSOR last_cursor_ = nullptr;
+	bool last_visible_ = false;
+	POINT last_pos_{-1, -1};
+};
+
 } // namespace shade

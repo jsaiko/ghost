@@ -229,4 +229,37 @@ bool cursor_from_hcursor(HCURSOR cursor, CursorImage *out) {
 	return true;
 }
 
+void CursorPoller::reset() {
+	last_cursor_ = nullptr;
+	last_visible_ = false;
+	last_pos_ = {-1, -1};
+}
+
+void CursorPoller::poll(POINT origin, CursorImage *cursor, CaptureResult *result) {
+	CURSORINFO ci{sizeof ci};
+	if (!GetCursorInfo(&ci)) {
+		return;
+	}
+	bool visible = (ci.flags & CURSOR_SHOWING) != 0;
+	if (visible && ci.hCursor != last_cursor_) {
+		CursorImage img;
+		if (cursor_from_hcursor(ci.hCursor, &img)) {
+			*cursor = std::move(img);
+			result->cursor_shape_changed = true;
+		}
+		last_cursor_ = ci.hCursor;
+	}
+	POINT pos{ci.ptScreenPos.x - origin.x, ci.ptScreenPos.y - origin.y};
+	if (visible != last_visible_ || pos.x != last_pos_.x || pos.y != last_pos_.y) {
+		result->cursor_moved = true;
+		result->cursor_visible = visible;
+		// GetCursorInfo reports the hotspot's position; Desktop Duplication
+		// reports the image's top-left. The pipeline works in hotspot terms.
+		result->cursor_x = pos.x;
+		result->cursor_y = pos.y;
+		last_visible_ = visible;
+		last_pos_ = pos;
+	}
+}
+
 } // namespace shade

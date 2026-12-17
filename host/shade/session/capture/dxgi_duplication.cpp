@@ -7,11 +7,19 @@
 #include "common/win_util.hpp"
 #include "session/capture/cursor_convert.hpp"
 
+#include <algorithm>
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
 
 namespace shade {
+
+namespace {
+
+// How often a polled pointer is looked at: a little faster than 60 fps.
+constexpr int kPointerPollMs = 8;
+
+} // namespace
 
 bool DxgiDuplicationSource::open(std::string *error) {
 	dup_.Reset();
@@ -89,6 +97,8 @@ bool DxgiDuplicationSource::open(std::string *error) {
 		height_ = rect_.bottom - rect_.top;
 		image_.assign((size_t)width_ * height_ * 4, 0);
 		has_image_ = false;
+		reports_pointer_ = false;
+		cursor_poller_.reset();
 		SHADE_LOG_INFO("capturing %ls (%dx%d at %ld,%ld) on %ls with Desktop Duplication", c.desc.DeviceName,
 			width_, height_, rect_.left, rect_.top, ad.Description);
 		return true;
@@ -102,11 +112,22 @@ FrameSource::Status DxgiDuplicationSource::capture(int timeout_ms, CaptureResult
 	if (!dup_) {
 		return Status::kLost;
 	}
+	if (timeout_ms < 0) {
+		timeout_ms = 0;
+	}
+	if (!reports_pointer_) {
+		// A polled pointer moves without waking AcquireNextFrame: poll it
+		// often enough to follow it smoothly.
+		timeout_ms = std::min(timeout_ms, kPointerPollMs);
+	}
 	DXGI_OUTDUPL_FRAME_INFO info{};
 	ComPtr<IDXGIResource> resource;
-	HRESULT hr = dup_->AcquireNextFrame((UINT)(timeout_ms < 0 ? 0 : timeout_ms), &info, &resource);
+	HRESULT hr = dup_->AcquireNextFrame((UINT)timeout_ms, &info, &resource);
 	if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-		return Status::kTimeout;
+		if (!reports_pointer_) {
+			cursor_poller_.poll(POINT{rect_.left, rect_.top}, &cursor_, result);
+		}
+		return result->cursor_moved || result->cursor_shape_changed ? Status::kOk : Status::kTimeout;
 	}
 	if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) {
 		// A desktop switch (UAC, the lock screen), a mode change, or a
@@ -125,6 +146,11 @@ FrameSource::Status DxgiDuplicationSource::capture(int timeout_ms, CaptureResult
 		if (SUCCEEDED(resource.As(&texture)) && read_back(texture.Get())) {
 			result->new_image = true;
 		}
+	}
+	if (info.LastMouseUpdateTime.QuadPart != 0) {
+		reports_pointer_ = true;
+	} else if (!reports_pointer_) {
+		cursor_poller_.poll(POINT{rect_.left, rect_.top}, &cursor_, result);
 	}
 	if (info.PointerShapeBufferSize > 0) {
 		read_pointer_shape(info.PointerShapeBufferSize);

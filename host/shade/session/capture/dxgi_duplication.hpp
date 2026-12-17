@@ -8,6 +8,7 @@
 // will take the texture directly.
 #pragma once
 
+#include "session/capture/cursor_convert.hpp"
 #include "session/capture/frame_source.hpp"
 
 #include <d3d11.h>
@@ -33,6 +34,12 @@ private:
 	Microsoft::WRL::ComPtr<ID3D11Texture2D> staging_;
 	RECT rect_{};
 	std::vector<uint8_t> shape_buf_;
+	// Whether Desktop Duplication has reported the pointer since open().
+	// It never does for a remote session's display (ghost-idd's), where
+	// the pointer is the remoting protocol's to draw; until it does, the
+	// pointer is polled.
+	bool reports_pointer_ = false;
+	CursorPoller cursor_poller_;
 };
 
 } // namespace shade

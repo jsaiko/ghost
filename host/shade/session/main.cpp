@@ -36,6 +36,7 @@
 #include <cstring>
 #include <ctime>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace {
@@ -45,6 +46,34 @@ std::atomic<bool> g_stop{false};
 BOOL WINAPI on_console_ctrl(DWORD) {
 	g_stop = true;
 	return TRUE;
+}
+
+// A Windows session with no mouse -- one ghost-wrds signed in, which gives
+// TermService no mouse device -- hides the pointer altogether: there is no
+// cursor for GetCursorInfo or Desktop Duplication to report, though
+// injected input still moves it. Windows shows it when Mouse Keys is on,
+// so this turns that on, for this Windows session only (not saved to the
+// user's profile). Returns the settings to put back, if it changed them.
+std::optional<MOUSEKEYS> show_pointer_without_mouse() {
+	if (GetSystemMetrics(SM_MOUSEPRESENT)) {
+		return std::nullopt;
+	}
+	MOUSEKEYS old{sizeof old};
+	if (!SystemParametersInfoW(SPI_GETMOUSEKEYS, sizeof old, &old, 0)) {
+		SHADE_LOG_ERROR("cannot read the Mouse Keys settings: %lu", GetLastError());
+		return std::nullopt;
+	}
+	if (old.dwFlags & MKF_MOUSEKEYSON) {
+		return std::nullopt;
+	}
+	MOUSEKEYS mk = old;
+	mk.dwFlags = (mk.dwFlags | MKF_MOUSEKEYSON | MKF_AVAILABLE) & ~MKF_INDICATOR;
+	if (!SystemParametersInfoW(SPI_SETMOUSEKEYS, sizeof mk, &mk, 0)) {
+		SHADE_LOG_ERROR("cannot turn on Mouse Keys: %lu", GetLastError());
+		return std::nullopt;
+	}
+	SHADE_LOG_INFO("this Windows session has no mouse; turned on Mouse Keys to show the pointer");
+	return old;
 }
 
 void usage() {
@@ -306,6 +335,7 @@ int main(int argc, char **argv) {
 			cert.sha256.c_str());
 	}
 
+	std::optional<MOUSEKEYS> mouse_keys = show_pointer_without_mouse();
 	shade::CursorImage last_shape;
 	bool cursor_hidden = false;
 	while (!g_stop) {
@@ -343,6 +373,9 @@ int main(int argc, char **argv) {
 	server.poll();
 	pipeline.stop();
 	injector.release_all();
+	if (mouse_keys) {
+		SystemParametersInfoW(SPI_SETMOUSEKEYS, sizeof *mouse_keys, &*mouse_keys, 0);
+	}
 	cert.remove_files();
 	timeEndPeriod(1);
 	return 0;

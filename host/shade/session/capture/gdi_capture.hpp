@@ -8,6 +8,7 @@
 // is the fallback.
 #pragma once
 
+#include "session/capture/cursor_convert.hpp"
 #include "session/capture/frame_source.hpp"
 
 namespace shade {
@@ -23,7 +24,6 @@ public:
 
 private:
 	void release();
-	void poll_cursor(CaptureResult *result);
 
 	RECT rect_{};
 	HDC screen_dc_ = nullptr;
@@ -31,9 +31,7 @@ private:
 	HBITMAP dib_ = nullptr;
 	HGDIOBJ old_bitmap_ = nullptr;
 	void *bits_ = nullptr;
-	HCURSOR last_cursor_ = nullptr;
-	bool last_visible_ = false;
-	POINT last_pos_{-1, -1};
+	CursorPoller cursor_poller_;
 };
 
 } // namespace shade

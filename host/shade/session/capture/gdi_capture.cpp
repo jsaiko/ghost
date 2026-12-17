@@ -65,8 +65,7 @@ bool GdiCaptureSource::open(std::string *error) {
 	old_bitmap_ = SelectObject(mem_dc_, dib_);
 	image_.assign((size_t)width_ * height_ * 4, 0);
 	has_image_ = false;
-	last_cursor_ = nullptr;
-	last_pos_ = {-1, -1};
+	cursor_poller_.reset();
 	SHADE_LOG_INFO("capturing the primary monitor (%dx%d at %ld,%ld) with GDI", width_, height_, rect_.left,
 		rect_.top);
 	return true;
@@ -88,7 +87,7 @@ FrameSource::Status GdiCaptureSource::capture(int timeout_ms, CaptureResult *res
 	}
 	if (!BitBlt(mem_dc_, 0, 0, width_, height_, screen_dc_, rect_.left, rect_.top, SRCCOPY | CAPTUREBLT)) {
 		// Fails while the secure desktop is up: nothing to show until it goes.
-		poll_cursor(result);
+		cursor_poller_.poll(POINT{rect_.left, rect_.top}, &cursor_, result);
 		return result->cursor_moved || result->cursor_shape_changed ? Status::kOk : Status::kTimeout;
 	}
 	GdiFlush();
@@ -98,36 +97,9 @@ FrameSource::Status GdiCaptureSource::capture(int timeout_ms, CaptureResult *res
 		has_image_ = true;
 		result->new_image = true;
 	}
-	poll_cursor(result);
+	cursor_poller_.poll(POINT{rect_.left, rect_.top}, &cursor_, result);
 	return result->new_image || result->cursor_moved || result->cursor_shape_changed ? Status::kOk
 																					  : Status::kTimeout;
-}
-
-void GdiCaptureSource::poll_cursor(CaptureResult *result) {
-	CURSORINFO ci{sizeof ci};
-	if (!GetCursorInfo(&ci)) {
-		return;
-	}
-	bool visible = (ci.flags & CURSOR_SHOWING) != 0;
-	if (visible && ci.hCursor != last_cursor_) {
-		CursorImage img;
-		if (cursor_from_hcursor(ci.hCursor, &img)) {
-			cursor_ = std::move(img);
-			result->cursor_shape_changed = true;
-		}
-		last_cursor_ = ci.hCursor;
-	}
-	POINT pos{ci.ptScreenPos.x - rect_.left, ci.ptScreenPos.y - rect_.top};
-	if (visible != last_visible_ || pos.x != last_pos_.x || pos.y != last_pos_.y) {
-		result->cursor_moved = true;
-		result->cursor_visible = visible;
-		// GetCursorInfo reports the hotspot's position; Desktop Duplication
-		// reports the image's top-left. The pipeline works in hotspot terms.
-		result->cursor_x = pos.x;
-		result->cursor_y = pos.y;
-		last_visible_ = visible;
-		last_pos_ = pos;
-	}
 }
 
 } // namespace shade
