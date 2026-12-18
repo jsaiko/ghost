@@ -14,9 +14,10 @@
 // not the user, so as SYSTEM in the user's Windows session this reaches
 // theirs.
 //
-// A copy made through OLE by another account -- Explorer's, seen from
-// SYSTEM under the service -- shows nothing but the "DataObject" format:
-// its files and text are the user's to read. Such a copy is read for this
+// A copy made through OLE by another account -- Explorer's, and the
+// clipboard helper's own offer, seen from SYSTEM under the service -- shows
+// nothing but the "DataObject" format, which can't even be asked for: its
+// files and text are the user's to read. Such a copy is read for this
 // by the clipboard helper, as the user (needs_user_read, user_read).
 //
 // The wire's text is UTF-8 with LF line ends; the clipboard's

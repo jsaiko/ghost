@@ -239,10 +239,12 @@ void WinClipboard::read() {
 			GlobalUnlock(data);
 		}
 	}
-	// A copy whose content only its owner's account sees: OLE's marker and
-	// nothing readable.
-	static const UINT data_object = RegisterClipboardFormatW(L"DataObject");
-	bool opaque = files.empty() && wide.empty() && !too_big && IsClipboardFormatAvailable(data_object);
+	// A copy whose content only its owner's account sees: something is on
+	// the clipboard, but nothing this can read. Windows lists another
+	// account's OLE copy to SYSTEM as "DataObject" and nothing else, and
+	// even IsClipboardFormatAvailable on that says no, so the test is that
+	// anything is there at all.
+	bool opaque = files.empty() && wide.empty() && !too_big && EnumClipboardFormats(0) != 0;
 	if (files.empty() && wide.empty() && !too_big) {
 		SHADE_LOG_DEBUG("clipboard: a copy with no text or files we can read (%s)", format_names().c_str());
 	}
@@ -337,10 +339,16 @@ bool WinClipboard::needs_user_read() {
 
 void WinClipboard::user_read(const UserClipboard &read) {
 	std::lock_guard<std::mutex> lock(mutex_);
-	if (!opaque_ || read.sequence != read_sequence_ || read.ours) {
-		return; // changed since, or nothing the user copied
+	if (!opaque_ || read.sequence != read_sequence_) {
+		return; // changed since
 	}
 	opaque_ = false;
+	if (read.ours) {
+		// The helper's offer of the viewer's files, which SYSTEM can't tell
+		// from a copy: forgotten, as read() does when it can.
+		files_.clear();
+		return;
+	}
 	std::string text = to_lf(read.text);
 	if (text.size() > gdp::kMaxClipboardBytes) {
 		text.clear();
