@@ -380,8 +380,11 @@ What it does now:
   hello's, or 60 Hz for none, and a `ResolutionChange`'s, to the nearest
   whole Hz from 30 to `-r` (60 by default), announced with
   `DisplaysChanged` and a keyframe. shade-session captures and encodes
-  at it; ghost-idd's modes are all 60 Hz, which is as fast as x264 keeps
-  up anyway (wraith caps its software encoder there too).
+  at it, except that above 2560x1600 x264 encodes at most 30 frames a
+  second: it can't keep up with 60 at 4K, and each frame gets twice the
+  bits. ghost-idd's modes are all 60 Hz, which is as fast as x264 keeps
+  up anyway (wraith caps its software encoder there too). The bitrate
+  ceiling (`-b`) is 80 Mbit/s by default, as wraith's is.
 - `DesktopState` (§7.13): `idle_inhibited` while a program holds the
   display awake (`ES_DISPLAY_REQUIRED`, as a playing video or a
   presentation asks), checked once a second. Windows keeps one execution

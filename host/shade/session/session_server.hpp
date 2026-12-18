@@ -54,7 +54,7 @@ public:
 		std::string host_user;
 		std::string host_name;
 		std::string encoder_name = "software";
-		uint32_t bitrate_ceiling_bps = 20'000'000;
+		uint32_t bitrate_ceiling_bps = 80'000'000;
 		// What the encoder can make, in the host's order of preference.
 		std::vector<std::string> codecs = {"h264"};
 		// Capabilities this host implements (gdp-spec.md §6.7).

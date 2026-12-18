@@ -260,7 +260,7 @@ void usage() {
 		"  -S          run under shade.exe\n"
 		"  -c CERT     PEM certificate (default: a throwaway one, generated)\n"
 		"  -k KEY      PEM private key for -c\n"
-		"  -b MBPS     video bitrate ceiling, Mbit/s (default 20)\n"
+		"  -b MBPS     video bitrate ceiling, Mbit/s (default 80)\n"
 		"  -r FPS      highest frame rate a viewer may ask for (default 60)\n"
 		"  -g          capture with GDI, never Desktop Duplication\n"
 		"  -v          verbose logging\n");
@@ -295,7 +295,7 @@ int main(int argc, char **argv) {
 	}
 
 	int port = 0;
-	int mbps = 20;
+	int mbps = 80; // wraith's encode.max_bitrate_mbps
 	int fps = 60;
 	bool force_gdi = false;
 	bool verbose = false;
