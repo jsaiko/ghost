@@ -1035,8 +1035,13 @@ void SessionServer::send_video_frame(const std::vector<uint8_t> &data, bool keyf
 	hdr.stream_id = 0;
 	hdr.frame_id = v->next_frame_id++;
 	hdr.flags = keyframe ? gdp::VideoDatagramHeader::kFlagKeyframe : 0;
-	// The capture time on the session clock (§11).
-	hdr.pts = v->clock.now_us() - (uint32_t)(held_us > 0 ? held_us : 0);
+	// The session clock now, as the frame goes to the transport, as wraith
+	// stamps it -- not its capture time. The viewer measures one-way delay
+	// as arrival minus pts (§7.5), which rate control reads as the path's
+	// queue: from capture, x264's encode time at 4K, which swings by tens of
+	// ms, read as queuing on a sub-millisecond LAN, cut the bitrate and
+	// reclassified the link as mobile. host_latency carries the time held.
+	hdr.pts = v->clock.now_us();
 	hdr.host_latency = gdp::VideoDatagramHeader::host_latency_from_us(held_us);
 	v->sent_frames[hdr.frame_id % Viewer::kSentFrames] = Viewer::SentFrame{hdr.frame_id, seq, layer_only, true};
 	// Read per frame: QUIC starts at its minimum MTU and raises the limit

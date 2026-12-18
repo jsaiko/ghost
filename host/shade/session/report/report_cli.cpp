@@ -316,6 +316,9 @@ fs::path desktop_directory() {
 } // namespace
 
 int run_report_mode(const char *directory) {
+	// Per-monitor DPI aware, as shade-session is: otherwise Windows reports
+	// a 200% monitor at half its size and 100%.
+	SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 	fs::path out_dir = directory && *directory ? fs::path(from_utf8(directory)) : desktop_directory();
 	char stamp[32];
 	time_t now = time(nullptr);
