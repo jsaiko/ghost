@@ -5,7 +5,9 @@
 // port, connections held pending until their SessionHello's token checks
 // out (§6.3), one viewer at a time with take-over (§6.4), the handshake
 // (§6.5-§6.7), the control and input streams, video sent as sliced
-// datagrams (§9), audio (§10), and the streams file transfer opens (§7.12).
+// datagrams (§9) with their parity (§9.7), audio (§10), and the streams
+// file transfer opens (§7.12). The video's bitrate, pacing and parity
+// follow the viewer's reports (§7.5; rate/).
 //
 // Which tokens are good is the caller's: a static token for a session
 // started by hand (§6.11), a lobby-minted one (§4.8) under the service.
@@ -18,6 +20,9 @@
 #include "gdp/framing.hpp"
 #include "gdp/transport.hpp"
 #include "session/capture/frame_source.hpp" // CursorImage
+#include "session/rate/fec_controller.hpp"
+#include "session/rate/path_rate_estimator.hpp"
+#include "session/rate/rate_controller.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -35,6 +40,7 @@ class FileList;
 class InputEnvelope;
 class SessionHello;
 class StatsReport;
+class StreamStats;
 } // namespace gdp::session
 
 namespace shade {
@@ -61,13 +67,20 @@ public:
 		// Whether a viewer's DisplayDescriptor.scale (§6.2) is passed on
 		// with its size; off, the session keeps its own.
 		bool client_scale = true;
+		// With "fec" in effect (§9.7, offered only if listed above): parity
+		// that follows the viewer's loss, a fixed share of the video, or none.
+		FecController::Mode fec_mode = FecController::Mode::kAuto;
+		double fec_fixed_ratio = 0.2;
 	};
 
 	// What a viewer was accepted with.
 	struct ViewerTerms {
 		bool bt709 = false;      // "color" in effect
 		bool refine = false;     // "refine" in effect: every payload a §9.5 container
-		int network_profile = 0; // its hello's gdp::session::NetworkProfile
+		// The gdp::session::NetworkProfile rate control runs on: its hello's,
+		// or for AUTO the one the link was classified as; network_profile_changed
+		// reports later changes.
+		int network_profile = 0;
 		bool clipboard = false;      // "clipboard" in effect
 		bool file = false;           // "file" in effect: its streams come to stream_opened
 		bool file_clipboard = false; // "file-clipboard" in effect (with "file" and "clipboard")
@@ -118,6 +131,12 @@ public:
 		std::function<void(std::unique_ptr<gdp::Stream>)> stream_opened;
 		// With "file-clipboard" in effect: the viewer's copied files.
 		std::function<void(const gdp::session::FileList &)> file_list_received;
+		// The encoder's bitrate as rate control moves it (§7.5): set once as
+		// a viewer is accepted, before viewer_attached, and on each change.
+		// The target less what FEC's parity takes.
+		std::function<void(uint32_t bitrate_bps)> bitrate_changed;
+		// An AUTO link reclassified (§6.9): the profile rate control runs on now.
+		std::function<void(int network_profile)> network_profile_changed;
 	};
 
 	SessionServer(Config config, Hooks hooks);
@@ -159,6 +178,13 @@ public:
 	uint32_t rtt_us() const;
 	bool send_queue_clear() const;
 
+	// Whether a frame should be encoded now (§7.5): false while the video's
+	// send backlog is past the network profile's limit, when a new frame
+	// would only queue behind it. Asked by the network loop as often as it
+	// runs; the frames skipped for it are reported with frames_skipped().
+	bool video_gate_open();
+	void frames_skipped(uint32_t count);
+
 	// Ends the viewer's connection with `code` (gdp-spec.md §12).
 	void close_viewer(uint64_t code);
 
@@ -194,10 +220,30 @@ private:
 		// output_scale was last asked.
 		double announced_scale = 1.0;
 		uint64_t scale_checked_us = 0;
-		// Loss repair (§7.5): the newest lost frame already acted on.
+		// Loss repair (§7.5): the newest lost frame already acted on, and a
+		// repair owed for owed_newest_lost once the profile's least interval
+		// between repair keyframes is up.
 		bool have_reported_loss = false;
 		uint32_t newest_lost = 0;
 		uint64_t last_repair_us = 0;
+		bool repair_owed = false;
+		uint32_t owed_newest_lost = 0;
+		// Rate control (§7.5, rate/): the target, the path's measured rate
+		// for pacing, and with "fec" the parity. What the transport counted
+		// at the last report, and the worst send backlog and the frames
+		// skipped for it since.
+		std::unique_ptr<RateController> rate;
+		PathRateEstimator path_rate;
+		std::unique_ptr<FecController> fec;
+		gdp::Connection::DatagramStats last_datagram_stats;
+		uint64_t max_queue_age_since_report = 0;
+		uint32_t frames_skipped_since_report = 0;
+		uint32_t encoder_bps = 0;
+		uint64_t pacing_bps = 0;
+		uint64_t logged_pacing_bps = 0;
+		double logged_fec_ratio = 0;
+		size_t slice_payload = 0;
+		std::vector<uint8_t> fec_scratch;
 		// The last report's highest_frame_id_acked: what is below it in the
 		// next report's bitmap was reported already.
 		bool have_stats = false;
@@ -232,6 +278,18 @@ private:
 	void on_control(const gdp::session::ControlEnvelope &env);
 	void on_input(const gdp::session::InputEnvelope &env);
 	void on_stats(const gdp::session::StatsReport &stats);
+	void on_stream_stats(uint32_t rtt_us, const gdp::session::StreamStats &s);
+	// The loss newly reported up to `highest`: refinement layers redone,
+	// and a keyframe for the newest lost frame that carried video.
+	void repair_loss(uint32_t highest, uint64_t new_loss, uint64_t loss_bitmap);
+	// A repair keyframe owed, if the profile's interval is up and no
+	// keyframe since has done it.
+	void service_owed_repair();
+	// The encoder's share of the rate controller's target, to
+	// bitrate_changed if it moved (or `force`).
+	void apply_bitrate(uint64_t interval_us, bool force);
+	// Video pacing from the target and the path's measured rate.
+	void apply_pacing();
 	void send_displays_changed();
 	// Passes a size and scale the viewer asked for to resize_requested, if
 	// §7.2 allows the size and they aren't the output's already. Returns

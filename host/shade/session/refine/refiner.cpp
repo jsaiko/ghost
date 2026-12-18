@@ -65,6 +65,16 @@ void Refiner::open(uint32_t width, uint32_t height, const Policy &policy, uint32
 		(long long)(policy.settle_us / 1000), budget);
 }
 
+void Refiner::set_policy(const Policy &policy) {
+	if (policy.settle_us == policy_.settle_us && policy.bandwidth_percent == policy_.bandwidth_percent &&
+		policy.burst_ms == policy_.burst_ms) {
+		return;
+	}
+	policy_ = policy;
+	tracker_.set_settle_us(policy.settle_us);
+	SHADE_LOG_INFO("refine: settle now %lld ms", (long long)(policy.settle_us / 1000));
+}
+
 void Refiner::set_paused(bool paused) {
 	if (paused == paused_) {
 		return;

@@ -15,6 +15,7 @@
 #include "common/win_util.hpp"
 #include "gdp/clock.hpp"
 #include "gdp/error_codes.hpp"
+#include "gdp/fec.hpp"
 #include "gdp/refine.hpp"
 #include "gdp/version.hpp"
 #include "session.pb.h"
@@ -39,6 +40,7 @@
 
 #include <openssl/crypto.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -98,6 +100,24 @@ bool file_transfer_enabled() {
 		return true;
 	}
 	return v != 0;
+}
+
+// Fec DWORD under ghost-wrds's key: forward error correction for the video
+// (gdp-spec.md §9.7), as wraith's network.fec. Absent, parity follows the
+// viewer's loss; 0 sends none (and "fec" isn't offered); 1-100 always sends
+// that many percent.
+void fec_setting(shade::FecController::Mode *mode, double *fixed_ratio) {
+	DWORD v = 0;
+	DWORD size = sizeof v;
+	if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ghost\\wrds", L"Fec", RRF_RT_REG_DWORD, nullptr, &v, &size) !=
+		ERROR_SUCCESS) {
+		*mode = shade::FecController::Mode::kAuto;
+	} else if (v == 0) {
+		*mode = shade::FecController::Mode::kOff;
+	} else {
+		*mode = shade::FecController::Mode::kFixed;
+		*fixed_ratio = std::min<DWORD>(v, 100) / 100.0;
+	}
 }
 
 // The scale Windows draws the monitor showing `output` at: its effective
@@ -219,7 +239,7 @@ void usage() {
 		"  -S          run under shade.exe\n"
 		"  -c CERT     PEM certificate (default: a throwaway one, generated)\n"
 		"  -k KEY      PEM private key for -c\n"
-		"  -b MBPS     video bitrate, Mbit/s (default 20)\n"
+		"  -b MBPS     video bitrate ceiling, Mbit/s (default 20)\n"
 		"  -r FPS      frame rate (default 60)\n"
 		"  -g          capture with GDI, never Desktop Duplication\n"
 		"  -v          verbose logging\n");
@@ -416,6 +436,14 @@ int main(int argc, char **argv) {
 	// x264 anyway, so the layer costs a hash per tile and the tiles it sends.
 	sc.capabilities.push_back(gdp::kCapabilityRefine);
 
+	// Forward error correction (gdp-spec.md §9.7), unless Fec is 0.
+	fec_setting(&sc.fec_mode, &sc.fec_fixed_ratio);
+	if (sc.fec_mode != shade::FecController::Mode::kOff) {
+		sc.capabilities.push_back(gdp::kCapabilityFec);
+	} else {
+		SHADE_LOG_INFO("no fec: Fec is 0");
+	}
+
 	// Text copied either side (gdp-spec.md §7.9), offered only if this can
 	// watch the session's clipboard.
 	shade::WinClipboard clipboard;
@@ -472,6 +500,8 @@ int main(int argc, char **argv) {
 		report_viewer(false);
 	};
 	hooks.keyframe_requested = [&] { pipeline.request_keyframe(); };
+	hooks.bitrate_changed = [&](uint32_t bitrate_bps) { pipeline.set_bitrate(bitrate_bps); };
+	hooks.network_profile_changed = [&](int profile) { pipeline.set_network_profile(profile); };
 	hooks.refine_paused = [&](bool paused) { pipeline.set_refine_paused(paused); };
 	hooks.frames_lost = [&](const std::vector<uint64_t> &seqs, bool unknown) { pipeline.frames_lost(seqs, unknown); };
 	hooks.resize_requested = [&](uint32_t w, uint32_t h, uint32_t refresh_mhz, uint32_t scale_percent) {
@@ -573,7 +603,7 @@ int main(int argc, char **argv) {
 	int w = 0;
 	int h = 0;
 	pipeline.output_size(&w, &h);
-	SHADE_LOG_INFO("listening on UDP port %d, streaming %dx%d at up to %d fps, %d Mbit/s", port, w, h, fps, mbps);
+	SHADE_LOG_INFO("listening on UDP port %d, streaming %dx%d at up to %d fps and %d Mbit/s", port, w, h, fps, mbps);
 	SHADE_LOG_INFO("certificate fingerprint %s", cert.sha256.c_str());
 	if (service) {
 		shade::control::SessionToService msg;
@@ -602,6 +632,9 @@ int main(int argc, char **argv) {
 	while (!g_stop) {
 		WaitForSingleObject(pipeline.event_handle(), 2);
 		server.poll();
+		// Rate control's frame gate, for the frames the pipeline encodes next.
+		server.frames_skipped(pipeline.take_frames_skipped());
+		pipeline.set_send_allowed(server.video_gate_open());
 		std::string copied;
 		if (have_clipboard && clipboard.take_change(&copied)) {
 			server.send_clipboard(copied);

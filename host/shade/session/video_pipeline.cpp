@@ -25,6 +25,10 @@ constexpr int64_t kDuplicationRetryUs = 2'000'000;
 // the desktop is still: one 60 Hz frame. The settle time is measured in
 // time, so this only bounds how late a due tile goes out.
 constexpr int64_t kPumpIntervalUs = 16'667;
+// How often a frame held back by rate control's gate looks again: the
+// backlog drains on the transport's schedule, and a few ms past that is
+// noise next to the backlog limit (tens of ms) that closed the gate.
+constexpr int64_t kGatePollUs = 4'000;
 
 } // namespace
 
@@ -123,6 +127,7 @@ void VideoPipeline::set_active(bool active, const ViewerTerms &terms) {
 	activated_ = active;
 	// A new viewer starts unpaused, with nothing lost (§7.8).
 	pause_request_ = -1;
+	profile_request_ = -1;
 	lost_seqs_.clear();
 	lost_unknown_ = false;
 	if (!active) {
@@ -136,6 +141,11 @@ void VideoPipeline::set_refine_paused(bool paused) {
 	pause_request_ = paused ? 1 : 0;
 }
 
+void VideoPipeline::set_network_profile(int network_profile) {
+	std::lock_guard<std::mutex> lock(mutex_);
+	profile_request_ = network_profile;
+}
+
 void VideoPipeline::frames_lost(const std::vector<uint64_t> &seqs, bool unknown) {
 	std::lock_guard<std::mutex> lock(mutex_);
 	lost_seqs_.insert(lost_seqs_.end(), seqs.begin(), seqs.end());
@@ -144,16 +154,24 @@ void VideoPipeline::frames_lost(const std::vector<uint64_t> &seqs, bool unknown)
 
 void VideoPipeline::apply_refine_requests() {
 	int pause = -1;
+	int profile = -1;
 	std::vector<uint64_t> lost;
 	bool unknown = false;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
 		std::swap(pause, pause_request_);
+		std::swap(profile, profile_request_);
 		lost.swap(lost_seqs_);
 		std::swap(unknown, lost_unknown_);
 	}
+	if (profile >= 0) {
+		network_profile_ = profile; // for a refiner opened later
+	}
 	if (!refine_) {
 		return;
+	}
+	if (profile >= 0 && refiner_.is_open()) {
+		refiner_.set_policy(Refiner::policy_for(profile));
 	}
 	if (!lost.empty() || unknown) {
 		refiner_.frames_lost(lost, unknown);
@@ -408,15 +426,28 @@ void VideoPipeline::run() {
 
 		now = (int64_t)gdp::monotonic_us();
 		bool want_keyframe = keyframe_requested_;
-		if ((dirty || want_keyframe || refresh_requested_) && source_->has_image() && now >= next_due_us) {
+		bool due = (dirty || want_keyframe || refresh_requested_) && source_->has_image() && now >= next_due_us;
+		if (due && !send_allowed_) {
+			// The send backlog is past the profile's limit: skip the frame,
+			// keyframe or not, rather than queue it behind the backlog, and
+			// look again shortly. What changed meanwhile goes in the frame
+			// encoded once it drains (the damage accumulates).
+			if (now >= next_skip_count_us_) {
+				frames_skipped_++;
+				next_skip_count_us_ = now + interval_us;
+			}
+			next_due_us = now + kGatePollUs;
+		} else if (due) {
 			keyframe_requested_ = false;
 			refresh_requested_ = false;
 			encode_and_push(want_keyframe);
 			dirty = false;
 			next_due_us = now + interval_us;
 			next_pump_us_ = now + kPumpIntervalUs;
-		} else if (refine_ && pump_valid_ && !dirty && now >= next_pump_us_ && refiner_.has_pending_work()) {
-			// Still: nothing to encode, but tiles are settling.
+		} else if (refine_ && pump_valid_ && !dirty && now >= next_pump_us_ && refiner_.has_pending_work() &&
+				   send_allowed_) {
+			// Still: nothing to encode, but tiles are settling -- not into a
+			// backed-up send queue, though.
 			pump_refinement();
 			next_pump_us_ = now + kPumpIntervalUs;
 		}

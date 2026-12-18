@@ -7,6 +7,7 @@
 #include "gdp/clock.hpp"
 #include "gdp/datagram.hpp"
 #include "gdp/error_codes.hpp"
+#include "gdp/fec.hpp"
 #include "gdp/file_transfer.hpp"
 #include "gdp/negotiation.hpp"
 #include "gdp/refine.hpp"
@@ -28,9 +29,12 @@ namespace gs = gdp::session;
 constexpr uint64_t kHelloDeadlineUs = 5'000'000;
 constexpr size_t kMaxPendingPerSource = 2;
 constexpr size_t kMaxPending = 16;
-// The least time between two keyframes sent to repair loss (§7.5): a burst
-// of loss reports must not turn into a burst of keyframes.
-constexpr uint64_t kMinRepairIntervalUs = 250'000;
+// Video datagrams are paced at this multiple of the rate controller's
+// target, never below kPacingFloorBps, and down to the path's measured rate
+// once it's known (apply_pacing): a keyframe at line rate overflows the
+// buffer of any slower hop on the way. wraith's [network] defaults.
+constexpr uint64_t kPacingMultiplier = 10;
+constexpr uint64_t kPacingFloorBps = 500'000'000;
 // How long a ResolutionChange that was passed on waits for frames of the
 // new size before it is answered with the size as it is (§7.2).
 constexpr uint64_t kResizeAnswerUs = 3'000'000;
@@ -184,6 +188,9 @@ void SessionServer::poll() {
 		SHADE_LOG_INFO("the output stayed %dx%d", viewer_->announced_width, viewer_->announced_height);
 		answer_resizes();
 	}
+	if (viewer_ && viewer_->accepted && !viewer_->closed) {
+		service_owed_repair();
+	}
 	// A new scale: answers a ResolutionChange that asked for it (which no
 	// frame of a new size will), or is announced as any change is (§7.2).
 	if (viewer_ && viewer_->accepted && hooks_.output_scale && now - viewer_->scale_checked_us >= kScalePollUs) {
@@ -309,6 +316,22 @@ void SessionServer::accept_viewer(Pending *p, const gs::SessionHello &hello, con
 	v->microphone = config_.microphone && gdp::has_capability(caps, gdp::kCapabilityMicrophone);
 	v->refine = gdp::has_capability(caps, gdp::kCapabilityRefine);
 
+	// Rate control starts from the profile the viewer asked for -- or, for
+	// AUTO, the one the handshake's RTT suggests -- below the -b ceiling,
+	// which a far-away viewer's link may not carry.
+	uint32_t handshake_rtt_us = v->conn->rtt_us();
+	v->rate = std::make_unique<RateController>(config_.bitrate_ceiling_bps, hello.network_profile(),
+		handshake_rtt_us, gdp::monotonic_us());
+	v->last_datagram_stats = v->conn->datagram_stats();
+	if (gdp::has_capability(caps, gdp::kCapabilityFec)) {
+		v->fec = std::make_unique<FecController>(config_.fec_mode, config_.fec_fixed_ratio);
+		v->fec->on_report(v->rate->params().kind, 0, 0, false); // the profile's floor
+		v->logged_fec_ratio = v->fec->ratio();
+		SHADE_LOG_INFO("fec %s, parity %.0f%% to start (%s)",
+			config_.fec_mode == FecController::Mode::kFixed ? "fixed" : "auto", v->fec->ratio() * 100.0,
+			gdp::fec_implementation());
+	}
+
 	int width = 0;
 	int height = 0;
 	uint32_t refresh = 60000;
@@ -343,7 +366,7 @@ void SessionServer::accept_viewer(Pending *p, const gs::SessionHello &hello, con
 	for (const std::string &c : caps) {
 		accept->add_capabilities(c);
 	}
-	accept->set_network_profile(hello.network_profile());
+	accept->set_network_profile(v->rate->params().kind); // §6.9: AUTO answered with its class
 	accept->set_via_gateway(hello.via_gateway());
 	accept->set_encoder(v->refine ? config_.encoder_name + "+refine" : config_.encoder_name);
 	accept->set_host_user(config_.host_user);
@@ -366,9 +389,11 @@ void SessionServer::accept_viewer(Pending *p, const gs::SessionHello &hello, con
 		}
 	}
 
-	// Pace datagrams at twice the ceiling: keyframes go out smoothly instead
-	// of overflowing a slower hop's buffer, ordinary frames see no delay.
-	v->conn->set_pacing_rate((uint64_t)config_.bitrate_ceiling_bps / 8 * 2);
+	apply_bitrate(0, true);
+	apply_pacing();
+	SHADE_LOG_INFO("network profile %s%s (handshake RTT %.1f ms), starting at %.1f Mbit/s of %.1f, paced at %.0f",
+		v->rate->params().name, v->rate->auto_profile() ? " (auto)" : "", handshake_rtt_us / 1000.0,
+		v->rate->target_bps() / 1e6, config_.bitrate_ceiling_bps / 1e6, v->pacing_bps / 1e6);
 	// §7.12: the viewer opens a "file" stream per file, four at once.
 	if (v->file) {
 		v->conn->on_stream = [this](std::unique_ptr<gdp::Stream> stream) {
@@ -402,7 +427,7 @@ void SessionServer::accept_viewer(Pending *p, const gs::SessionHello &hello, con
 		ViewerTerms terms;
 		terms.bt709 = v->bt709;
 		terms.refine = v->refine;
-		terms.network_profile = (int)hello.network_profile();
+		terms.network_profile = (int)v->rate->params().kind;
 		terms.clipboard = v->clipboard;
 		terms.file = v->file;
 		terms.file_clipboard = v->file_clipboard;
@@ -502,79 +527,247 @@ void SessionServer::on_control(const gs::ControlEnvelope &env) {
 }
 
 void SessionServer::on_stats(const gs::StatsReport &stats) {
-	Viewer *v = viewer_.get();
 	for (const gs::StreamStats &s : stats.streams()) {
-		if (s.stream_id() != 0) {
-			continue;
+		if (s.stream_id() == 0) {
+			on_stream_stats(stats.rtt_us(), s);
 		}
-		// Bit i of the bitmap is frame (highest - i). Only the bits for
-		// frames past the last report's highest can be news.
-		const uint32_t highest = s.highest_frame_id_acked();
-		uint64_t new_loss = s.loss_bitmap();
-		if (v->have_stats) {
-			uint32_t advance = highest - v->last_highest_acked;
-			new_loss = advance >= 64 ? new_loss : new_loss & ((uint64_t{1} << advance) - 1);
-		}
-		v->have_stats = true;
-		v->last_highest_acked = highest;
+	}
+}
 
-		// Refinement: each newly lost frame's layer is redone, at once --
-		// that costs only what the frame carried.
-		if (v->refine && new_loss != 0 && hooks_.frames_lost) {
-			std::vector<uint64_t> seqs;
-			bool unknown = false;
-			for (uint64_t bits = new_loss; bits != 0; bits &= bits - 1) {
-				unsigned long i = 0;
-				_BitScanForward64(&i, bits);
-				uint32_t frame_id = highest - (uint32_t)i;
-				const Viewer::SentFrame &sent = v->sent_frames[frame_id % Viewer::kSentFrames];
-				if (sent.valid && sent.frame_id == frame_id) {
-					seqs.push_back(sent.seq);
-				} else {
-					unknown = true;
-				}
-			}
-			hooks_.frames_lost(seqs, unknown);
-		}
+void SessionServer::on_stream_stats(uint32_t rtt_us, const gs::StreamStats &s) {
+	Viewer *v = viewer_.get();
+	// Bit i of the bitmap is frame (highest - i). Only the bits for frames
+	// past the last report's highest can be news.
+	const uint32_t highest = s.highest_frame_id_acked();
+	uint64_t new_loss = s.loss_bitmap();
+	if (v->have_stats) {
+		uint32_t advance = highest - v->last_highest_acked;
+		new_loss = advance >= 64 ? new_loss : new_loss & ((uint64_t{1} << advance) - 1);
+	}
+	v->have_stats = true;
+	v->last_highest_acked = highest;
 
-		// The video: the newest lost frame that carried any. A layer-only
-		// frame broke no reference.
-		uint64_t video_loss = s.loss_bitmap();
-		for (uint64_t bits = video_loss; bits != 0; bits &= bits - 1) {
+	// The path's rate, from the large frames the viewer timed: what pacing
+	// comes down to.
+	uint64_t report_us = gdp::monotonic_us();
+	bool path_changed = v->path_rate.expire(report_us);
+	for (const gs::FrameTrain &train : s.trains()) {
+		v->path_rate.add(train.bytes(), train.span_us(), report_us);
+		path_changed = true;
+	}
+	if (path_changed) {
+		apply_pacing();
+	}
+
+	gdp::Connection::DatagramStats now_stats = v->conn->datagram_stats();
+	RateSample sample;
+	sample.now_us = report_us;
+	sample.rtt_us = rtt_us ? rtt_us : v->conn->rtt_us();
+	sample.sent_bytes = now_stats.sent_bytes - v->last_datagram_stats.sent_bytes;
+	sample.acked_datagrams = now_stats.acked_datagrams - v->last_datagram_stats.acked_datagrams;
+	sample.lost_datagrams = now_stats.lost_datagrams - v->last_datagram_stats.lost_datagrams;
+	sample.queue_age_us = std::max(v->max_queue_age_since_report, now_stats.oldest_queued_age_us);
+	sample.frames_skipped = v->frames_skipped_since_report;
+	if (s.interval_us() != 0) {
+		sample.has_receiver_stats = true;
+		sample.interval_us = s.interval_us();
+		sample.bytes_received = s.bytes_received();
+		sample.delay_samples = s.delay_samples();
+		sample.delay_min_us = s.delay_min_us();
+		sample.delay_avg_us = s.delay_avg_us();
+	}
+	v->last_datagram_stats = now_stats;
+	v->max_queue_age_since_report = 0;
+	v->frames_skipped_since_report = 0;
+
+	const gs::NetworkProfile profile_before = v->rate->params().kind;
+	const uint32_t before = v->rate->target_bps();
+	const bool changed = v->rate->on_sample(sample);
+	if (v->fec) {
+		v->fec->on_report(v->rate->params().kind, s.slices_expected(), s.slices_lost(), new_loss != 0);
+		double ratio = v->fec->ratio();
+		if ((ratio == 0.0) != (v->logged_fec_ratio == 0.0) || std::abs(ratio - v->logged_fec_ratio) >= 0.05) {
+			SHADE_LOG_INFO("fec parity %.0f%% -> %.0f%% (slices lost %llu/%llu before recovery, %u frames recovered)",
+				v->logged_fec_ratio * 100.0, ratio * 100.0, (unsigned long long)s.slices_lost(),
+				(unsigned long long)s.slices_expected(), s.fec_recovered_frames());
+			v->logged_fec_ratio = ratio;
+		}
+	}
+	SHADE_LOG_DEBUG("rate %s target %.1f Mbit/s, sent %.1f, received %.1f, paced %.0f, path %.1f, queuing %.1f ms, "
+					"backlog %.1f ms, lost %llu/%llu, skipped %u, rtt %.1f ms%s%s",
+		v->rate->params().name, v->rate->target_bps() / 1e6,
+		sample.has_receiver_stats ? sample.sent_bytes * 8.0 / (double)sample.interval_us : 0.0,
+		sample.has_receiver_stats ? sample.bytes_received * 8.0 / (double)sample.interval_us : 0.0,
+		v->pacing_bps / 1e6, v->path_rate.estimate_bps() / 1e6, v->rate->queuing_delay_us() / 1000.0,
+		sample.queue_age_us / 1000.0, (unsigned long long)sample.lost_datagrams,
+		(unsigned long long)(sample.lost_datagrams + sample.acked_datagrams), sample.frames_skipped,
+		sample.rtt_us / 1000.0, *v->rate->last_reason() ? ", " : "", v->rate->last_reason());
+	apply_bitrate(s.interval_us(), changed);
+	if (changed) {
+		apply_pacing();
+		// Climbing happens every clean report; only cuts are worth a line.
+		if (v->rate->target_bps() < before) {
+			SHADE_LOG_INFO("bitrate %.1f -> %.1f Mbit/s (%s: queuing %.1f ms, backlog %.1f ms, lost %llu/%llu "
+						   "datagrams, rtt %.1f ms, %u frames skipped)",
+				before / 1e6, v->rate->target_bps() / 1e6, v->rate->last_reason(),
+				v->rate->queuing_delay_us() / 1000.0, sample.queue_age_us / 1000.0,
+				(unsigned long long)sample.lost_datagrams,
+				(unsigned long long)(sample.lost_datagrams + sample.acked_datagrams), sample.rtt_us / 1000.0,
+				sample.frames_skipped);
+		}
+	} else if (std::strcmp(v->rate->last_reason(), "rebase") == 0) {
+		SHADE_LOG_INFO("queuing delay of %.1f ms survived two cuts: taking it as the path's new base",
+			v->rate->queuing_delay_us() / 1000.0);
+	}
+	if (v->rate->params().kind != profile_before) {
+		SHADE_LOG_INFO("network profile %s -> %s (auto)", network_profile_params(profile_before).name,
+			v->rate->params().name);
+		gs::ControlEnvelope env;
+		env.mutable_network_profile_changed()->set_profile(v->rate->params().kind);
+		send_control(env);
+		if (hooks_.network_profile_changed) {
+			hooks_.network_profile_changed((int)v->rate->params().kind);
+		}
+	}
+
+	repair_loss(highest, new_loss, s.loss_bitmap());
+}
+
+void SessionServer::repair_loss(uint32_t highest, uint64_t new_loss, uint64_t loss_bitmap) {
+	Viewer *v = viewer_.get();
+	// Refinement: each newly lost frame's layer is redone, at once -- that
+	// costs only what the frame carried.
+	if (v->refine && new_loss != 0 && hooks_.frames_lost) {
+		std::vector<uint64_t> seqs;
+		bool unknown = false;
+		for (uint64_t bits = new_loss; bits != 0; bits &= bits - 1) {
 			unsigned long i = 0;
 			_BitScanForward64(&i, bits);
 			uint32_t frame_id = highest - (uint32_t)i;
 			const Viewer::SentFrame &sent = v->sent_frames[frame_id % Viewer::kSentFrames];
-			if (sent.valid && sent.frame_id == frame_id && sent.layer_only) {
-				video_loss &= ~(uint64_t{1} << i);
+			if (sent.valid && sent.frame_id == frame_id) {
+				seqs.push_back(sent.seq);
+			} else {
+				unknown = true;
 			}
 		}
-		if (video_loss == 0) {
-			continue;
+		hooks_.frames_lost(seqs, unknown);
+	}
+
+	// The video: the newest lost frame that carried any. A layer-only frame
+	// broke no reference.
+	uint64_t video_loss = loss_bitmap;
+	for (uint64_t bits = video_loss; bits != 0; bits &= bits - 1) {
+		unsigned long i = 0;
+		_BitScanForward64(&i, bits);
+		uint32_t frame_id = highest - (uint32_t)i;
+		const Viewer::SentFrame &sent = v->sent_frames[frame_id % Viewer::kSentFrames];
+		if (sent.valid && sent.frame_id == frame_id && sent.layer_only) {
+			video_loss &= ~(uint64_t{1} << i);
 		}
-		unsigned long bit = 0;
-		_BitScanForward64(&bit, video_loss);
-		uint32_t newest = highest - (uint32_t)bit;
-		if (v->have_reported_loss && gdp::pts_diff(newest, v->newest_lost) <= 0) {
-			continue; // nothing newer than what was already repaired
+	}
+	if (video_loss == 0) {
+		return;
+	}
+	unsigned long bit = 0;
+	_BitScanForward64(&bit, video_loss);
+	uint32_t newest = highest - (uint32_t)bit;
+	if (v->have_reported_loss && gdp::pts_diff(newest, v->newest_lost) <= 0) {
+		return; // nothing newer than what was already repaired, or is owed
+	}
+	v->have_reported_loss = true;
+	v->newest_lost = newest;
+	if (v->sent_keyframe && gdp::pts_diff(v->last_keyframe_id, newest) > 0) {
+		return; // a keyframe sent after the lost frame already repairs it
+	}
+	v->repair_owed = true;
+	v->owed_newest_lost = newest;
+	service_owed_repair();
+}
+
+void SessionServer::service_owed_repair() {
+	Viewer *v = viewer_.get();
+	if (!v->repair_owed) {
+		return;
+	}
+	// A keyframe that went out on its own since the loss did the repair.
+	if (v->sent_keyframe && gdp::pts_diff(v->last_keyframe_id, v->owed_newest_lost) > 0) {
+		v->repair_owed = false;
+		return;
+	}
+	// Every loss gets its keyframe, but no sooner than the profile allows
+	// after the last: on a lossy link a keyframe -- many times a P-frame's
+	// size -- for every drop would court the next one.
+	uint64_t now = gdp::monotonic_us();
+	if (v->last_repair_us != 0 && now - v->last_repair_us < v->rate->params().keyframe_min_interval_us) {
+		return;
+	}
+	SHADE_LOG_DEBUG("frame %u reported lost; repairing with a keyframe", v->owed_newest_lost);
+	v->repair_owed = false;
+	v->last_repair_us = now;
+	if (hooks_.keyframe_requested) {
+		hooks_.keyframe_requested();
+	}
+}
+
+void SessionServer::apply_bitrate(uint64_t interval_us, bool force) {
+	Viewer *v = viewer_.get();
+	uint32_t target = v->rate->target_bps();
+	uint32_t encoder = v->fec ? v->fec->encoder_bps(target, interval_us) : target;
+	// The share moves a little with every report's measured overhead; only
+	// a real move is worth reconfiguring the encoder for.
+	if (!force && v->encoder_bps != 0 && (uint64_t)encoder * 50 > (uint64_t)v->encoder_bps * 49 &&
+		(uint64_t)encoder * 50 < (uint64_t)v->encoder_bps * 51) {
+		return;
+	}
+	v->encoder_bps = encoder;
+	if (hooks_.bitrate_changed) {
+		hooks_.bitrate_changed(encoder);
+	}
+}
+
+void SessionServer::apply_pacing() {
+	// Once the viewer has timed a few large frames, a path slower than the
+	// fixed multiple is paced at its estimate: a backlog then drains no
+	// faster than the path's slowest hop carries it, rather than filling a
+	// shallow router queue until it drops. Never below the target, though,
+	// and that is how a faster path is found: the target keeps climbing
+	// while reports are clean, pacing follows it past the estimate, and
+	// frames that then arrive as fast as they were paced raise the estimate
+	// too (docs/design/transport-and-rate-control.md#pacing).
+	Viewer *v = viewer_.get();
+	uint64_t target = v->rate->target_bps();
+	uint64_t paced = std::max(kPacingMultiplier * target, kPacingFloorBps);
+	if (v->path_rate.estimate_bps() != 0) {
+		paced = std::min(paced, std::max(v->path_rate.estimate_bps(), target));
+	}
+	// Only a real move is worth a line: the estimate shifts a little with
+	// every large frame.
+	if (v->logged_pacing_bps == 0 || paced * 10 < v->logged_pacing_bps * 8 ||
+		paced * 10 > v->logged_pacing_bps * 12) {
+		if (v->logged_pacing_bps != 0) {
+			SHADE_LOG_DEBUG("pacing %.0f -> %.0f Mbit/s (path %.1f Mbit/s from %zu frames, target %.1f Mbit/s)",
+				v->logged_pacing_bps / 1e6, paced / 1e6, v->path_rate.estimate_bps() / 1e6,
+				v->path_rate.samples(), target / 1e6);
 		}
-		if (v->sent_keyframe && gdp::pts_diff(v->last_keyframe_id, newest) > 0) {
-			// A keyframe sent after the lost frame already repairs it.
-			v->have_reported_loss = true;
-			v->newest_lost = newest;
-			continue;
-		}
-		uint64_t now = gdp::monotonic_us();
-		if (now - v->last_repair_us < kMinRepairIntervalUs) {
-			continue; // reconsidered on the next report
-		}
-		SHADE_LOG_DEBUG("frame %u reported lost; repairing with a keyframe", newest);
-		v->have_reported_loss = true;
-		v->newest_lost = newest;
-		v->last_repair_us = now;
-		if (hooks_.keyframe_requested) {
-			hooks_.keyframe_requested();
-		}
+		v->logged_pacing_bps = paced;
+	}
+	v->pacing_bps = paced;
+	v->conn->set_pacing_rate(paced / 8);
+}
+
+bool SessionServer::video_gate_open() {
+	if (!active() || viewer_->closed) {
+		return true;
+	}
+	uint64_t age = viewer_->conn->datagram_stats().oldest_queued_age_us;
+	viewer_->max_queue_age_since_report = std::max(viewer_->max_queue_age_since_report, age);
+	return viewer_->rate->should_send_frame(age);
+}
+
+void SessionServer::frames_skipped(uint32_t count) {
+	if (active() && !viewer_->closed) {
+		viewer_->frames_skipped_since_report += count;
 	}
 }
 
@@ -726,11 +919,25 @@ void SessionServer::send_video_frame(const std::vector<uint8_t> &data, bool keyf
 	hdr.pts = v->clock.now_us() - (uint32_t)(held_us > 0 ? held_us : 0);
 	hdr.host_latency = gdp::VideoDatagramHeader::host_latency_from_us(held_us);
 	v->sent_frames[hdr.frame_id % Viewer::kSentFrames] = Viewer::SentFrame{hdr.frame_id, seq, layer_only, true};
-	size_t max_payload = gdp::slice_payload_for(v->conn->max_datagram_size());
-	bool sent = gdp::slice_video_frame(hdr, data.data(), data.size(), max_payload,
-		[v](const uint8_t *dg, size_t len) { return v->conn->send_datagram(dg, len); });
+	// Read per frame: QUIC starts at its minimum MTU and raises the limit
+	// over the first round trips. Every slice of one frame is the same size.
+	uint16_t max_datagram = v->conn->max_datagram_size();
+	size_t max_payload = v->fec ? gdp::fec_slice_payload_for(max_datagram) : gdp::slice_payload_for(max_datagram);
+	if (max_payload != v->slice_payload) {
+		SHADE_LOG_DEBUG("video slices now %zu bytes (max datagram %u)", max_payload, max_datagram);
+		v->slice_payload = max_payload;
+	}
+	auto send = [v](const uint8_t *dg, size_t len) { return v->conn->send_datagram(dg, len); };
+	bool sent = gdp::slice_video_frame(hdr, data.data(), data.size(), max_payload, send);
 	if (!sent) {
 		SHADE_LOG_DEBUG("frame %u could not be queued whole", hdr.frame_id);
+	} else if (v->fec) {
+		// Parity right behind the data (§9.7): a frame that all arrives is
+		// decoded without waiting for it.
+		auto parity_for = [v, keyframe](size_t k) { return v->fec->parity_for(k, keyframe); };
+		size_t parity = gdp::send_video_parity(hdr, data.data(), data.size(), max_payload, parity_for, send,
+			&v->fec_scratch);
+		v->fec->on_sent(data.size(), parity);
 	}
 	if (keyframe) {
 		v->last_keyframe_id = hdr.frame_id;

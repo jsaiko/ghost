@@ -86,15 +86,21 @@ Limitations section.
   attached before sign-in. Untested with spectre: drag and drop, files
   over 4 GiB, cancelling, a disconnect mid-paste, the lock screen or UAC
   coming up during a paste, Win+V's history.
+- Rate control and FEC (`host/shade/session/rate/`) are tested only
+  against shade-probe over loopback, with loss made in the probe: the
+  parity adapting and repair keyframes spaced by profile. Untested: the
+  bitrate's response to a real congested or lossy link (no netem on
+  Windows; a Linux client through netem, or clumsy), the frame gate
+  skipping frames, pacing from spectre's frame trains, an `AUTO` link
+  reclassified, and any of it with spectre.
 
 ## Client
 
 - FEC (gdp-spec.md §9.7) has run on the netem harness only, on x86 with
   AVX2 at both ends. Untested: a real Wi-Fi or mobile link, the SSSE3
   and scalar paths outside the unit tests, NEON on an arm64 client (a
-  Mac, a Raspberry Pi Wisp image), MSVC's CPUID path (not compiled yet),
-  and the policy's constants (the per-profile floors, the 3x gain, 64
-  slices per block) beyond the harness's four lossy profiles.
+  Mac, a Raspberry Pi Wisp image), and the policy's constants (the
+  per-profile floors, the 3x gain, 64 slices per block) beyond the harness's four lossy profiles.
 
 - Security keys (gdp-spec.md §8.7, ADR 0015) are tested end to end on
   Linux only (a YubiKey 5: a browser sign-in in a session on another

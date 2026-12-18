@@ -21,6 +21,11 @@
 // report how much of the output the overlay plane ends up covering exactly,
 // -Z (with -l) to pause refinement at half time and resume at three quarters.
 //
+// Rate control and FEC (gdp-spec.md §7.5, §9.7): -e offers "fec", -d PCT drops
+// that share of the video and parity datagrams at random, as a lossy link
+// would, and -N lan|internet|mobile names the network profile (auto otherwise).
+// Its StatsReports carry the loss, slice and byte counts spectre's do.
+//
 // File transfer (gdp-spec.md §7.12): -f FILE sends FILE to the session, as
 // a drop on spectre's window does; -G DIR fetches the files the session's
 // clipboard holds into DIR; -C FILE copies FILE on the viewer's side
@@ -28,6 +33,7 @@
 
 #include "gdp/clock.hpp"
 #include "gdp/datagram.hpp"
+#include "gdp/fec.hpp"
 #include "gdp/file_transfer.hpp"
 #include "gdp/framing.hpp"
 #include "gdp/lobby_client.hpp"
@@ -58,7 +64,8 @@ void usage() {
 		"usage: shade-probe -h HOST -p PORT -P SHA256 -t TOKEN [-s SECONDS] [-o FILE] [-m] [-r WxH[@S]] [-R WxH[@S]]\n"
 		"       shade-probe -h HOST -L LOBBY_PORT -K LOBBY_SHA256 -u USER [-s SECONDS] [-o FILE] [-m] [-r WxH[@S]] [-R WxH[@S]]\n"
 		"         (password in SHADE_PROBE_PASSWORD)\n"
-		"       file transfer: [-f FILE] [-G DIR] [-C FILE]\n");
+		"       file transfer: [-f FILE] [-G DIR] [-C FILE]\n"
+		"       rate control: [-e] [-d PERCENT] [-N lan|internet|mobile]\n");
 }
 
 struct Target {
@@ -366,6 +373,13 @@ struct SizeRequests {
 	double change_scale = 0;
 };
 
+// -e, -d, -N: the link the probe asks for and plays.
+struct LinkOptions {
+	bool fec = false;
+	int drop_percent = 0;
+	gs::NetworkProfile profile = gs::NETWORK_PROFILE_AUTO;
+};
+
 // WxH, or WxH@SCALE (1.5 for 150%).
 bool parse_size(const char *v, uint32_t *w, uint32_t *h, double *scale) {
 	return v && sscanf_s(v, "%ux%u@%lf", w, h, scale) >= 2;
@@ -374,7 +388,8 @@ bool parse_size(const char *v, uint32_t *w, uint32_t *h, double *scale) {
 int run_session(const Target &target, int seconds, const std::string &out_path, bool move_pointer, bool refine,
 	const FileOptions &file_options,
 	bool pause_refine,
-	const SizeRequests &sizes) {
+	const SizeRequests &sizes,
+	const LinkOptions &link) {
 	FILE *out = nullptr;
 	if (fopen_s(&out, out_path.c_str(), "wb") != 0 || !out) {
 		fprintf(stderr, "cannot write %s\n", out_path.c_str());
@@ -397,6 +412,13 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 	// After a DisplaysChanged: report the next frame (§7.2: a keyframe).
 	bool report_next_frame = false;
 	bool sent_change = false;
+	// -e, -d: datagrams dropped on purpose, the frames lost for good (bit i
+	// is frame highest - i, as in StreamStats.loss_bitmap), the bytes that
+	// arrived since the last report, and the frames FEC rebuilt.
+	uint32_t drop_state = 0x9e3779b9u;
+	uint64_t dropped = 0, datagrams = 0, lost_frames = 0, recovered_frames = 0;
+	uint64_t loss_bitmap = 0;
+	uint64_t bytes_since_report = 0, last_report_us = 0;
 	FileProbe files(file_options);
 	// With -l: the overlay plane (§9.6), as which pixels are set, and what
 	// built it.
@@ -444,6 +466,8 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 							printf(" %s", c.c_str());
 						}
 						printf("\n");
+						printf("network profile %s, bitrate ceiling %.1f Mbit/s\n",
+							gs::NetworkProfile_Name(a.network_profile()).c_str(), a.bitrate_ceiling_bps() / 1e6);
 						if (file_options.any()) {
 							bool file = false;
 							for (const auto &c : a.capabilities()) {
@@ -473,6 +497,9 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 						printf("displays changed: %ux%u, scale %.2f\n", d.width(), d.height(), d.scale());
 						size_plane(d.width(), d.height());
 						report_next_frame = true;
+					} else if (env.has_network_profile_changed()) {
+						printf("network profile now %s\n",
+							gs::NetworkProfile_Name(env.network_profile_changed().profile()).c_str());
 					} else if (env.has_file_list()) {
 						files.on_file_list(env.file_list());
 					} else if (env.has_file_fetch()) {
@@ -496,6 +523,10 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 				hello->add_capabilities("clipboard");
 				hello->add_capabilities(gdp::kCapabilityFileClipboard);
 			}
+			if (link.fec) {
+				hello->add_capabilities(gdp::kCapabilityFec);
+			}
+			hello->set_network_profile(link.profile);
 			hello->add_decoders("software");
 			hello->set_client_name("shade-probe");
 			if (sizes.hello_width) {
@@ -512,15 +543,46 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 		}
 	};
 	conn->on_datagram = [&](const uint8_t *data, size_t len, uint64_t) {
-		gdp::VideoDatagramHeader hdr;
-		const uint8_t *payload = nullptr;
-		size_t payload_len = 0;
-		if (!gdp::VideoDatagramHeader::decode(data, len, &hdr, &payload, &payload_len)) {
+		auto channel = gdp::peek_channel(data, len);
+		if (channel != gdp::DatagramChannel::kVideo && channel != gdp::DatagramChannel::kVideoParity) {
 			return;
 		}
+		datagrams++;
+		if (link.drop_percent > 0) {
+			drop_state = drop_state * 1664525u + 1013904223u;
+			if ((drop_state >> 8) % 100 < (uint32_t)link.drop_percent) {
+				dropped++;
+				return;
+			}
+		}
+		bytes_since_report += len;
+		const uint8_t *payload = nullptr;
+		size_t payload_len = 0;
 		gdp::VideoFrameReassembler::Frame frame;
-		if (!reassembler.push(hdr, payload, payload_len, &frame)) {
-			return;
+		if (channel == gdp::DatagramChannel::kVideoParity) {
+			gdp::VideoParityHeader phdr;
+			if (!gdp::VideoParityHeader::decode(data, len, &phdr, &payload, &payload_len) ||
+				!reassembler.push_parity(phdr, payload, payload_len, &frame)) {
+				return;
+			}
+		} else {
+			gdp::VideoDatagramHeader hdr;
+			if (!gdp::VideoDatagramHeader::decode(data, len, &hdr, &payload, &payload_len) ||
+				!reassembler.push(hdr, payload, payload_len, &frame)) {
+				return;
+			}
+		}
+		recovered_frames += frame.recovered ? 1 : 0;
+		// Frames between the last delivered and this one never will be.
+		if (have_highest) {
+			uint32_t advance = frame.frame_id - highest;
+			loss_bitmap = advance >= 64 ? 0 : loss_bitmap << advance;
+			for (uint32_t i = 1; i < advance; ++i) {
+				lost_frames++;
+				if (i < 64) {
+					loss_bitmap |= uint64_t{1} << i;
+				}
+			}
 		}
 		highest = frame.frame_id;
 		have_highest = true;
@@ -610,7 +672,18 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 				gs::StreamStats *st = s->add_streams();
 				st->set_stream_id(0);
 				st->set_highest_frame_id_acked(highest);
+				st->set_loss_bitmap(loss_bitmap);
+				gdp::VideoFrameReassembler::Stats rs = reassembler.take_stats();
+				st->set_slices_expected(rs.slices_expected);
+				st->set_slices_lost(rs.slices_lost);
+				st->set_fec_recovered_frames(rs.frames_recovered);
+				if (last_report_us) {
+					st->set_interval_us((uint32_t)(now - last_report_us));
+					st->set_bytes_received(bytes_since_report);
+				}
 			}
+			last_report_us = now;
+			bytes_since_report = 0;
 			control->send_message(env);
 		}
 	}
@@ -630,6 +703,11 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 				   "pixels, %u bad containers; the plane covers %.1f%% of the output\n",
 				resets, layer_only, clear_rects, tile_rects, tile_bytes / 1024.0, bad_containers,
 				plane.empty() ? 0.0 : 100.0 * (double)set / (double)plane.size());
+		}
+		if (link.fec || link.drop_percent) {
+			printf("link: %llu of %llu datagrams dropped, %llu frames lost, %llu rebuilt from parity\n",
+				(unsigned long long)dropped, (unsigned long long)datagrams, (unsigned long long)lost_frames,
+				(unsigned long long)recovered_frames);
 		}
 		printf("wrote %s\n", out_path.c_str());
 		exit_code = frames ? 0 : 1;
@@ -662,6 +740,7 @@ int main(int argc, char **argv) {
 	bool pause_refine = false;
 	SizeRequests sizes;
 	FileOptions file_options;
+	LinkOptions link;
 	for (int i = 1; i < argc; ++i) {
 		std::string a = argv[i];
 		const char *v = i + 1 < argc ? argv[i + 1] : nullptr;
@@ -695,6 +774,17 @@ int main(int argc, char **argv) {
 			file_options.copy = v, ++i;
 		} else if (a == "-m") {
 			move_pointer = true;
+		} else if (a == "-e") {
+			link.fec = true;
+		} else if (a == "-d" && v) {
+			link.drop_percent = atoi(v), ++i;
+		} else if (a == "-N" && v) {
+			std::string p = v;
+			++i;
+			link.profile = p == "lan"	   ? gs::NETWORK_PROFILE_LAN
+						   : p == "internet" ? gs::NETWORK_PROFILE_INTERNET
+						   : p == "mobile"	 ? gs::NETWORK_PROFILE_MOBILE
+											 : gs::NETWORK_PROFILE_AUTO;
 		} else if (a == "-r" && parse_size(v, &sizes.hello_width, &sizes.hello_height, &sizes.hello_scale)) {
 			++i;
 		} else if (a == "-R" && parse_size(v, &sizes.change_width, &sizes.change_height, &sizes.change_scale)) {
@@ -728,5 +818,5 @@ int main(int argc, char **argv) {
 		usage();
 		return 2;
 	}
-	return run_session(target, seconds, out_path, move_pointer, refine, file_options, pause_refine, sizes);
+	return run_session(target, seconds, out_path, move_pointer, refine, file_options, pause_refine, sizes, link);
 }

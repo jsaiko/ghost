@@ -65,6 +65,9 @@ public:
 	uint32_t height() const { return tracker_.height(); }
 
 	void set_bitrate(uint32_t bitrate_bps) { target_bps_ = bitrate_bps; }
+	// Another profile's policy, for a link reclassified mid-session; tiles
+	// already settling keep their place.
+	void set_policy(const Policy &policy);
 	void set_paused(bool paused);
 
 	// A real frame, about to be encoded: builds its layer, which the next

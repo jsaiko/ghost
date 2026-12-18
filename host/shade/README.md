@@ -308,6 +308,23 @@ What it does now:
 - Capture with DXGI Desktop Duplication (GDI as the fallback, or with
   `-g`), pointer shape and position sent separately.
 - H.264 with x264 (software), keyframes on request and on reported loss.
+- Rate control (gdp-spec.md §7.5, `session/rate/`), wraith's
+  (docs/design/transport-and-rate-control.md), written again for shade:
+  the bitrate follows the viewer's reports of queuing delay, loss and
+  what arrived, between the network profile's floor and the `-b`
+  ceiling; an `AUTO` link is classified from the handshake's RTT and
+  reclassified as it's measured (`NetworkProfileChanged`, which also
+  moves refinement's settle time); video is paced at the path's measured
+  rate; a frame due while the send backlog is past the profile's limit
+  is skipped rather than queued; and repair keyframes are spaced by the
+  profile (none on a LAN, 300 ms internet, 600 ms mobile).
+- `fec` capability, forward error correction (§9.7): Reed-Solomon parity
+  behind each frame, following the slice loss the viewer reports (none on
+  a LAN until there is some, at least 5% internet, 15% mobile), with
+  keyframes getting more; the encoder's share of the target is what the
+  parity leaves. `Fec` under `HKLM\SOFTWARE\ghost\wrds` = 0 turns it off,
+  1-100 fixes the parity at that percentage, for sessions started
+  afterwards.
 - `color` capability: BT.709 when the client offers it, BT.601 otherwise.
 - `refine` capability, lossless refinement (gdp-spec.md §7.8,
   `session/refine/`): a still desktop converges to bit-exact while
@@ -333,8 +350,7 @@ What it does now:
 - `file` and `file-clipboard` capabilities: files both ways, as the
   session's user (above).
 
-Not yet: hardware encoders (NVENC, AMF, QSV), FEC, rate adaptation, the
-viewer's shared folders (`file-share`: Windows has no FUSE to mount them
+Not yet: hardware encoders (NVENC, AMF, QSV), the viewer's shared folders (`file-share`: Windows has no FUSE to mount them
 in), a notification when files arrive, and the device redirections.
 
 ## Building
@@ -381,6 +397,15 @@ shade-probe -h 127.0.0.1 -p 47100 -P FINGERPRINT -t SECRET -s 5 -o out.h264
 and their rate, and writes the video as an Annex B `.h264` file. With
 `-l` it offers lossless refinement and reports how much of the output
 the overlay plane ends up covering exactly; `-Z` adds a pause and resume.
+
+Rate control and FEC: `-e` offers `fec`, `-d PERCENT` drops that share
+of the video and parity datagrams at random, and `-N lan|internet|mobile`
+names the network profile; the probe reports the frames lost and those
+rebuilt from parity, and `shade-session -v` logs each report's rate
+decision. Dropped in the probe, the loss never reaches QUIC, so it moves
+the parity and the repair keyframes but not the bitrate, and nothing on
+loopback fills the send queue; the bitrate's response to a congested link
+is untested here.
 
 File transfer: `-f FILE` sends a file to the session, `-G DIR` fetches
 the files the session's clipboard holds into `DIR`, and `-C FILE` copies

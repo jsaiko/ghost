@@ -59,6 +59,15 @@ add_library(shade_refine STATIC
 )
 target_link_libraries(shade_refine PUBLIC shade_common gdp)
 
+# Rate control and FEC policy (session/rate/), pure logic, on its own so the
+# tests link it without the rest.
+add_library(shade_rate STATIC
+  session/rate/fec_controller.cpp
+  session/rate/path_rate_estimator.cpp
+  session/rate/rate_controller.cpp
+)
+target_link_libraries(shade_rate PUBLIC shade_common gdp)
+
 add_executable(shade-session
   session/main.cpp
   session/service_channel.cpp
@@ -91,6 +100,7 @@ target_link_libraries(shade-session PRIVATE
   shade_common
   shade_token
   shade_refine
+  shade_rate
   gdp
   OpenSSL::Crypto
   "${X264_LIBRARY}"
@@ -110,6 +120,12 @@ add_test(NAME shade_token_test COMMAND shade_token_test)
 add_executable(shade_refine_test tests/refine_test.cpp)
 target_link_libraries(shade_refine_test PRIVATE shade_refine)
 add_test(NAME shade_refine_test COMMAND shade_refine_test)
+
+foreach(t rate_controller path_rate_estimator fec_controller)
+  add_executable(shade_${t}_test tests/${t}_test.cpp)
+  target_link_libraries(shade_${t}_test PRIVATE shade_rate)
+  add_test(NAME shade_${t}_test COMMAND shade_${t}_test)
+endforeach()
 
 # The viewer's copied files as Explorer's file descriptors want them
 # (session/files/client_file_tree.*), on their own.

@@ -85,6 +85,14 @@ public:
 	void set_active(bool active, const ViewerTerms &terms = {});
 	void request_keyframe() { keyframe_requested_ = true; }
 	void set_bitrate(uint32_t bitrate_bps) { bitrate_bps_ = bitrate_bps; }
+	// Rate control's frame gate (SessionServer::video_gate_open): closed,
+	// a frame due is skipped rather than queued behind the backlog, and
+	// encoded once it opens, with everything that changed meanwhile.
+	void set_send_allowed(bool allowed) { send_allowed_ = allowed; }
+	// The frames skipped for the gate since the last call.
+	uint32_t take_frames_skipped() { return frames_skipped_.exchange(0); }
+	// The profile rate control runs on now, for refinement's policy.
+	void set_network_profile(int network_profile);
 	// The viewer's RefinePause (gdp-spec.md §7.8).
 	void set_refine_paused(bool paused);
 	// Payloads (PipelineEvent::seq) the viewer reports lost; `unknown`, a
@@ -136,6 +144,11 @@ private:
 	std::atomic<bool> keyframe_requested_{false};
 	std::atomic<uint32_t> bitrate_bps_{0};
 	uint32_t applied_bitrate_ = 0;
+	std::atomic<bool> send_allowed_{true};
+	std::atomic<uint32_t> frames_skipped_{0};
+	// Pipeline thread only: when a frame skipped for the gate next counts
+	// (once per frame interval, as a frame the screen would have sent).
+	int64_t next_skip_count_us_ = 0;
 	int64_t last_duplication_try_us_ = 0;
 
 	// Guarded by mutex_.
@@ -146,6 +159,7 @@ private:
 	ViewerTerms terms_;
 	// Refinement requests from the network thread, for the pipeline's.
 	int pause_request_ = -1; // -1 none, else the paused state asked for
+	int profile_request_ = -1; // -1 none, else a new network profile
 	std::vector<uint64_t> lost_seqs_;
 	bool lost_unknown_ = false;
 	std::deque<PipelineEvent> queue_;
