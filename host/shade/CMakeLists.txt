@@ -93,6 +93,8 @@ add_executable(shade-session
   session/files/helper_pipe.cpp
   session/files/session_files.cpp
   session/files/user_token.cpp
+  session/report/report_cli.cpp
+  session/report/report_server.cpp
   session/input/input_injector.cpp
 )
 target_include_directories(shade-session PRIVATE "${X264_INCLUDE_DIR}" "${SHADE_PROTO_GEN_DIR}")
@@ -105,7 +107,7 @@ target_link_libraries(shade-session PRIVATE
   OpenSSL::Crypto
   "${X264_LIBRARY}"
   Opus::opus
-  d3d11 dxgi shcore winmm wtsapi32 ole32 shell32 userenv
+  d3d11 dxgi shcore winmm wtsapi32 ole32 shell32 userenv powrprof
 )
 
 # A headless session client for testing shade-session where spectre can't

@@ -334,13 +334,19 @@ void SessionServer::accept_viewer(Pending *p, const gs::SessionHello &hello, con
 
 	int width = 0;
 	int height = 0;
-	uint32_t refresh = 60000;
 	if (hooks_.output_size) {
-		hooks_.output_size(&width, &height, &refresh);
+		hooks_.output_size(&width, &height);
 	}
+	// §6.2: the hello's rate, or 60 Hz for none, so that a rate an earlier
+	// viewer asked for doesn't outlast it.
+	const uint32_t refresh_hz = frame_rate_for(hello.displays_size() > 0 ? hello.displays(0).refresh_mhz() : 0);
+	const uint32_t refresh = refresh_hz * 1000;
 	v->announced_width = width;
 	v->announced_height = height;
 	v->refresh_mhz = refresh;
+	if (hooks_.frame_rate_changed) {
+		hooks_.frame_rate_changed(refresh_hz);
+	}
 	if (hooks_.output_scale) {
 		v->announced_scale = hooks_.output_scale();
 		v->scale_checked_us = gdp::monotonic_us();
@@ -407,18 +413,18 @@ void SessionServer::accept_viewer(Pending *p, const gs::SessionHello &hello, con
 	v->clock.reset();
 	v->accepted = true;
 	send_control(env);
+	v->codec = codec;
+	for (const std::string &c : caps) {
+		v->capabilities += (v->capabilities.empty() ? "" : " ") + c;
+	}
 	SHADE_LOG_INFO("viewer %s (%s) attached: %s %dx%d, capabilities [%s]", v->conn->remote_host().c_str(),
-		v->client_name.empty() ? "unnamed" : v->client_name.c_str(), codec.c_str(), width, height, [&] {
-			std::string s;
-			for (const std::string &c : caps) {
-				s += (s.empty() ? "" : " ") + c;
-			}
-			return s;
-		}().c_str());
+		v->client_name.empty() ? "unnamed" : v->client_name.c_str(), codec.c_str(), width, height,
+		v->capabilities.c_str());
 
 	if (have_cursor_) {
 		send_cursor_shape(cursor_);
 	}
+	send_desktop_state(); // §7.13: one after SessionAccept, whatever it says
 	// §7.9: the clipboard may have changed while no viewer was attached.
 	if (hooks_.clipboard_text) {
 		send_clipboard(hooks_.clipboard_text());
@@ -452,7 +458,15 @@ void SessionServer::detach_viewer(const char *why) {
 	}
 	bool was_accepted = viewer_->accepted;
 	SHADE_LOG_INFO("viewer detached: %s", why && *why ? why : "closed");
+	if (was_accepted) {
+		last_viewer_ = viewer_summary() + "left: " + (why && *why ? why : "closed") + "\n";
+	}
 	viewer_.reset();
+	if (diagnostics_done_) {
+		auto done = std::move(diagnostics_done_);
+		diagnostics_done_ = nullptr;
+		done("not answered: the viewer left first\n");
+	}
 	if (was_accepted && hooks_.viewer_detached) {
 		hooks_.viewer_detached();
 	}
@@ -490,7 +504,13 @@ void SessionServer::on_control(const gs::ControlEnvelope &env) {
 		// later, so a request passed on is answered by the frames of the new
 		// size (send_video_frame), or after kResizeAnswerUs without them;
 		// anything else is answered at once.
-		if (request_size(env.resolution_change().display())) {
+		// A new frame rate takes effect at once, and is announced before
+		// any frame at it (§7.2); 0 keeps the current one.
+		const gs::DisplayDescriptor &d = env.resolution_change().display();
+		if (d.refresh_mhz() != 0 && set_frame_rate(frame_rate_for(d.refresh_mhz()))) {
+			send_displays_changed();
+		}
+		if (request_size(d)) {
 			viewer_->resize_answers_owed++;
 			viewer_->resize_answer_due_us = gdp::monotonic_us() + kResizeAnswerUs;
 		} else if (viewer_->resize_answers_owed > 0) {
@@ -512,6 +532,13 @@ void SessionServer::on_control(const gs::ControlEnvelope &env) {
 	} else if (env.has_refine_pause()) {
 		if (viewer_->refine && hooks_.refine_paused) {
 			hooks_.refine_paused(env.refine_pause().paused());
+		}
+	} else if (env.has_diagnostics_report()) {
+		// §7.11: the answer to a DiagnosticsRequest, if one is waiting.
+		if (diagnostics_done_) {
+			auto done = std::move(diagnostics_done_);
+			diagnostics_done_ = nullptr;
+			done(env.diagnostics_report().text());
 		}
 	} else if (env.has_logout_request()) {
 		if (hooks_.logout_requested) {
@@ -771,6 +798,99 @@ void SessionServer::frames_skipped(uint32_t count) {
 	}
 }
 
+std::string SessionServer::viewer_summary() const {
+	const Viewer *v = viewer_.get();
+	std::string text = "viewer: " + v->conn->remote_host() + " (" +
+		(v->client_name.empty() ? std::string("unnamed") : v->client_name) + ")\n";
+	text += "codec: " + v->codec + "\n";
+	text += "capabilities: " + v->capabilities + "\n";
+	return text;
+}
+
+std::string SessionServer::status_text() const {
+	if (!active() || viewer_->closed) {
+		return "viewer attached: no\n" +
+			(last_viewer_.empty() ? std::string("no viewer has been accepted yet\n") : "the last one:\n" + last_viewer_);
+	}
+	const Viewer *v = viewer_.get();
+	char line[256];
+	std::string text = "viewer attached: yes\n" + viewer_summary();
+	snprintf(line, sizeof line, "output: %dx%d at %.2f Hz, scale %u%%\n", v->announced_width, v->announced_height,
+		v->refresh_mhz / 1000.0, scale_percent(v->announced_scale));
+	text += line;
+	snprintf(line, sizeof line, "network profile: %s%s\n", v->rate->params().name,
+		v->rate->auto_profile() ? " (auto)" : "");
+	text += line;
+	snprintf(line, sizeof line,
+		"bitrate: target %.1f Mbit/s of %.1f, encoder %.1f, paced at %.0f, path %.1f, queuing %.1f ms, rtt %.1f ms\n",
+		v->rate->target_bps() / 1e6, config_.bitrate_ceiling_bps / 1e6, v->encoder_bps / 1e6, v->pacing_bps / 1e6,
+		v->path_rate.estimate_bps() / 1e6, v->rate->queuing_delay_us() / 1000.0, v->conn->rtt_us() / 1000.0);
+	text += line;
+	if (v->fec) {
+		snprintf(line, sizeof line, "fec parity: %.0f%% (%s)\n", v->fec->ratio() * 100.0, gdp::fec_implementation());
+		text += line;
+	}
+	gdp::Connection::DatagramStats d = v->conn->datagram_stats();
+	snprintf(line, sizeof line, "datagrams: %llu sent, %llu lost, %llu queued now\n",
+		(unsigned long long)d.sent_datagrams, (unsigned long long)d.lost_datagrams,
+		(unsigned long long)d.queued_datagrams);
+	text += line;
+	text += "encoder: " + config_.encoder_name + (v->refine ? "+refine" : "") + "\n";
+	return text;
+}
+
+uint32_t SessionServer::frame_rate_for(uint32_t refresh_mhz) const {
+	constexpr uint32_t kDefaultRefreshHz = 60;
+	constexpr uint32_t kMinRefreshHz = 30;
+	const uint32_t max = std::max<uint32_t>(1, config_.max_refresh_hz);
+	if (refresh_mhz == 0) {
+		return std::min(kDefaultRefreshHz, max);
+	}
+	return std::clamp((refresh_mhz + 500) / 1000, std::min(kMinRefreshHz, max), max);
+}
+
+bool SessionServer::set_frame_rate(uint32_t hz) {
+	Viewer *v = viewer_.get();
+	if (!v || hz * 1000 == v->refresh_mhz) {
+		return false;
+	}
+	SHADE_LOG_INFO("frame rate now %u Hz (was %.0f)", hz, v->refresh_mhz / 1000.0);
+	v->refresh_mhz = hz * 1000;
+	if (hooks_.frame_rate_changed) {
+		hooks_.frame_rate_changed(hz);
+	}
+	return true;
+}
+
+void SessionServer::set_idle_inhibited(bool inhibited) {
+	if (inhibited == idle_inhibited_) {
+		return;
+	}
+	idle_inhibited_ = inhibited;
+	SHADE_LOG_DEBUG("the desktop %s the display awake", inhibited ? "holds" : "no longer holds");
+	send_desktop_state();
+}
+
+void SessionServer::send_desktop_state() {
+	if (!active() || viewer_->closed) {
+		return;
+	}
+	gs::ControlEnvelope env;
+	env.mutable_desktop_state()->set_idle_inhibited(idle_inhibited_);
+	send_control(env);
+}
+
+bool SessionServer::request_client_diagnostics(std::function<void(std::string)> done) {
+	if (!active() || viewer_->closed || diagnostics_done_) {
+		return false;
+	}
+	diagnostics_done_ = std::move(done);
+	gs::ControlEnvelope env;
+	env.mutable_diagnostics_request();
+	send_control(env);
+	return true;
+}
+
 void SessionServer::on_input(const gs::InputEnvelope &env) {
 	if (!viewer_ || !viewer_->accepted) {
 		return;
@@ -803,7 +923,7 @@ bool SessionServer::request_size(const gs::DisplayDescriptor &d) {
 	} else {
 		SHADE_LOG_INFO("viewer asked for %ux%u", w, h);
 	}
-	return hooks_.resize_requested && hooks_.resize_requested(w, h, d.refresh_mhz(), scale);
+	return hooks_.resize_requested && hooks_.resize_requested(w, h, viewer_ ? viewer_->refresh_mhz : 0, scale);
 }
 
 void SessionServer::answer_resizes() {

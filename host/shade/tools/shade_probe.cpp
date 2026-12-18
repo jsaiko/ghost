@@ -26,6 +26,10 @@
 // would, and -N lan|internet|mobile names the network profile (auto otherwise).
 // Its StatsReports carry the loss, slice and byte counts spectre's do.
 //
+// -H HZ asks for that frame rate in the hello, -Y HZ halfway through
+// (ResolutionChange). It answers a DiagnosticsRequest (§7.11) with a line
+// of its own and prints each DesktopState (§7.13).
+//
 // File transfer (gdp-spec.md §7.12): -f FILE sends FILE to the session, as
 // a drop on spectre's window does; -G DIR fetches the files the session's
 // clipboard holds into DIR; -C FILE copies FILE on the viewer's side
@@ -65,7 +69,8 @@ void usage() {
 		"       shade-probe -h HOST -L LOBBY_PORT -K LOBBY_SHA256 -u USER [-s SECONDS] [-o FILE] [-m] [-r WxH[@S]] [-R WxH[@S]]\n"
 		"         (password in SHADE_PROBE_PASSWORD)\n"
 		"       file transfer: [-f FILE] [-G DIR] [-C FILE]\n"
-		"       rate control: [-e] [-d PERCENT] [-N lan|internet|mobile]\n");
+		"       rate control: [-e] [-d PERCENT] [-N lan|internet|mobile]\n"
+		"       frame rate: [-H HZ] (in the hello) [-Y HZ] (halfway through)\n");
 }
 
 struct Target {
@@ -370,6 +375,8 @@ struct SizeRequests {
 	uint32_t hello_width = 0, hello_height = 0;
 	double hello_scale = 0;
 	uint32_t change_width = 0, change_height = 0;
+	// -H, -Y: a frame rate, Hz, in the hello and the change (0: none).
+	uint32_t hello_hz = 0, change_hz = 0;
 	double change_scale = 0;
 };
 
@@ -494,9 +501,21 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 							env.cursor_shape().argb8888().size());
 					} else if (env.has_displays_changed()) {
 						const gs::DisplayDescriptor &d = env.displays_changed().outputs(0).display();
-						printf("displays changed: %ux%u, scale %.2f\n", d.width(), d.height(), d.scale());
+						printf("displays changed: %ux%u @ %.2f Hz, scale %.2f\n", d.width(), d.height(),
+							d.refresh_mhz() / 1000.0, d.scale());
 						size_plane(d.width(), d.height());
 						report_next_frame = true;
+					} else if (env.has_desktop_state()) {
+						printf("desktop state: idle_inhibited=%d\n", env.desktop_state().idle_inhibited());
+					} else if (env.has_diagnostics_request()) {
+						// §7.11: answered once, as spectre does.
+						gs::ControlEnvelope reply;
+						char text[160];
+						snprintf(text, sizeof text, "shade-probe: %u frames received (%u keyframes) so far\n", frames,
+							keyframes);
+						reply.mutable_diagnostics_report()->set_text(text);
+						control->send_message(reply);
+						printf("diagnostics requested; answered\n");
 					} else if (env.has_network_profile_changed()) {
 						printf("network profile now %s\n",
 							gs::NetworkProfile_Name(env.network_profile_changed().profile()).c_str());
@@ -529,11 +548,12 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 			hello->set_network_profile(link.profile);
 			hello->add_decoders("software");
 			hello->set_client_name("shade-probe");
-			if (sizes.hello_width) {
+			if (sizes.hello_width || sizes.hello_hz) {
 				gs::DisplayDescriptor *d = hello->add_displays();
 				d->set_width(sizes.hello_width);
 				d->set_height(sizes.hello_height);
 				d->set_scale(sizes.hello_scale);
+				d->set_refresh_mhz(sizes.hello_hz * 1000);
 			}
 			control->send_message(env);
 		} else if (st == gdp::ConnectionState::kShutdown) {
@@ -638,15 +658,18 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 		Sleep(2);
 		transport.dispatch();
 		uint64_t now = gdp::monotonic_us();
-		if (accepted && control && sizes.change_width && !sent_change && now - start >= (uint64_t)seconds * 500'000) {
+		if (accepted && control && (sizes.change_width || sizes.change_hz) && !sent_change &&
+			now - start >= (uint64_t)seconds * 500'000) {
 			sent_change = true;
 			gs::ControlEnvelope env;
 			env.mutable_resolution_change()->set_stream_id(0);
 			env.mutable_resolution_change()->mutable_display()->set_width(sizes.change_width);
 			env.mutable_resolution_change()->mutable_display()->set_height(sizes.change_height);
 			env.mutable_resolution_change()->mutable_display()->set_scale(sizes.change_scale);
+			env.mutable_resolution_change()->mutable_display()->set_refresh_mhz(sizes.change_hz * 1000);
 			control->send_message(env);
-			printf("asked for %ux%u, scale %.2f\n", sizes.change_width, sizes.change_height, sizes.change_scale);
+			printf("asked for %ux%u, scale %.2f, %u Hz\n", sizes.change_width, sizes.change_height, sizes.change_scale,
+				sizes.change_hz);
 		}
 		if (accepted && control && pause_refine && pause_step < 2 &&
 			now - start >= (uint64_t)seconds * (pause_step == 0 ? 500'000 : 750'000)) {
@@ -787,6 +810,10 @@ int main(int argc, char **argv) {
 											 : gs::NETWORK_PROFILE_AUTO;
 		} else if (a == "-r" && parse_size(v, &sizes.hello_width, &sizes.hello_height, &sizes.hello_scale)) {
 			++i;
+		} else if (a == "-H" && v) {
+			sizes.hello_hz = (uint32_t)atoi(v), ++i;
+		} else if (a == "-Y" && v) {
+			sizes.change_hz = (uint32_t)atoi(v), ++i;
 		} else if (a == "-R" && parse_size(v, &sizes.change_width, &sizes.change_height, &sizes.change_scale)) {
 			++i;
 		} else {

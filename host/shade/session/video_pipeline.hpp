@@ -85,6 +85,9 @@ public:
 	void set_active(bool active, const ViewerTerms &terms = {});
 	void request_keyframe() { keyframe_requested_ = true; }
 	void set_bitrate(uint32_t bitrate_bps) { bitrate_bps_ = bitrate_bps; }
+	// The frame rate to encode at (gdp-spec.md §6.2), from the next frame;
+	// a change reopens the encoder, so the first frame at it is a keyframe.
+	void set_fps(int fps) { fps_requested_ = fps; }
 	// Rate control's frame gate (SessionServer::video_gate_open): closed,
 	// a frame due is skipped rather than queued behind the backlog, and
 	// encoded once it opens, with everything that changed meanwhile.
@@ -144,6 +147,7 @@ private:
 	std::atomic<bool> keyframe_requested_{false};
 	std::atomic<uint32_t> bitrate_bps_{0};
 	uint32_t applied_bitrate_ = 0;
+	std::atomic<int> fps_requested_{0}; // 0: Config::fps
 	std::atomic<bool> send_allowed_{true};
 	std::atomic<uint32_t> frames_skipped_{0};
 	// Pipeline thread only: when a frame skipped for the gate next counts

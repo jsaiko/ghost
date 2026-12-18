@@ -320,7 +320,7 @@ void VideoPipeline::pump_refinement() {
 }
 
 void VideoPipeline::run() {
-	const int64_t interval_us = 1'000'000 / std::max(1, config_.fps);
+	int64_t interval_us = 1'000'000 / std::max(1, config_.fps);
 	int64_t next_due_us = 0;
 	bool dirty = false;
 
@@ -338,6 +338,12 @@ void VideoPipeline::run() {
 			terms = terms_;
 		}
 
+		// The viewer's frame rate: the encoder reopens at it, with a keyframe.
+		if (int fps = fps_requested_.load(); fps > 0 && fps != config_.fps) {
+			config_.fps = fps;
+			interval_us = 1'000'000 / fps;
+			encoder_.close();
+		}
 		if (activated) {
 			// A new viewer: its own refinement, started over at its first
 			// frame.

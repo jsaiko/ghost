@@ -93,6 +93,17 @@ Limitations section.
   Windows; a Linux client through netem, or clumsy), the frame gate
   skipping frames, pacing from spectre's frame trains, an `AUTO` link
   reclassified, and any of it with spectre.
+- Support reports (`shade-session --report`) are tested only with
+  shade-session started by hand as the same user; untested under the
+  service (a SYSTEM pipe server, the user's report connecting to it) and
+  with spectre's DiagnosticsReport.
+- `DesktopState.idle_inhibited` reads the machine's execution state, so
+  any session's video keeps every viewer's display awake. Per session
+  needs the power requests' processes: `powercfg /requests`'s source
+  (`CallNtPowerInformation(GetPowerRequestList)`) is undocumented.
+- Frame rates above 60 Hz need ghost-idd to offer modes at the viewer's
+  rate (it gets the rate in `IOCTL_GHOST_IDD_SET_SIZE` and ignores it),
+  and a hardware encoder to keep up.
 
 ## Client
 

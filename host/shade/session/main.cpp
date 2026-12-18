@@ -26,6 +26,8 @@
 #include "session/files/session_files.hpp"
 #include "session/files/user_token.hpp"
 #include "session/input/input_injector.hpp"
+#include "session/report/report_cli.hpp"
+#include "session/report/report_server.hpp"
 #include "session/service_channel.hpp"
 #include "session/session_cert.hpp"
 #include "session/session_server.hpp"
@@ -34,6 +36,7 @@
 
 #include <windows.h>
 
+#include <powerbase.h>
 #include <shellscalingapi.h>
 #include <timeapi.h>
 #include <wtsapi32.h>
@@ -62,6 +65,8 @@ std::atomic<uint64_t> g_end_code{(uint64_t)gdp::ErrorCode::kSessionEnded};
 HANDLE g_viewer_closed = nullptr;
 // How long Windows may be kept waiting for that while it ends the session.
 constexpr DWORD kViewerCloseMs = 5000;
+// How often whether the desktop holds the display awake is checked.
+constexpr uint64_t kIdleCheckUs = 1'000'000;
 
 // AudioCapture DWORD under ghost-wrds's key: whether sessions get a
 // microphone, as ghost-audio.dll reads it (audio/devices.cpp). 1, the
@@ -118,6 +123,20 @@ void fec_setting(shade::FecController::Mode *mode, double *fixed_ratio) {
 		*mode = shade::FecController::Mode::kFixed;
 		*fixed_ratio = std::min<DWORD>(v, 100) / 100.0;
 	}
+}
+
+// Whether a program holds the display awake (SetThreadExecutionState's or a
+// power request's ES_DISPLAY_REQUIRED: a video playing, a presentation), for
+// DesktopState (gdp-spec.md §7.13). Windows keeps one execution state for
+// the whole machine, so on a host with several users this is true while any
+// of their sessions holds it: a hint that may keep a viewer's display awake
+// for someone else's video.
+bool display_required() {
+	EXECUTION_STATE state = 0;
+	if (CallNtPowerInformation(SystemExecutionState, nullptr, 0, &state, sizeof state) != 0) {
+		return false;
+	}
+	return (state & ES_DISPLAY_REQUIRED) != 0;
 }
 
 // The scale Windows draws the monitor showing `output` at: its effective
@@ -229,10 +248,12 @@ void usage() {
 	fprintf(stderr,
 		"usage: shade-session -l PORT [-t TOKEN] [options]\n"
 		"       shade-session -S [options]\n"
+		"       shade-session --report [DIRECTORY]\n"
 		"\n"
 		"Streams this Windows session to one spectre client. With -l, without a\n"
 		"lobby (gdp-spec.md 6.11), the token from -t or SHADE_TOKEN; with -S, as\n"
-		"started by shade.exe, which sends its settings on stdin.\n"
+		"started by shade.exe, which sends its settings on stdin. --report, run in\n"
+		"the session, writes a support report (default: to the desktop).\n"
 		"\n"
 		"  -l PORT     UDP port to listen on\n"
 		"  -t TOKEN    static token the client must present\n"
@@ -240,7 +261,7 @@ void usage() {
 		"  -c CERT     PEM certificate (default: a throwaway one, generated)\n"
 		"  -k KEY      PEM private key for -c\n"
 		"  -b MBPS     video bitrate ceiling, Mbit/s (default 20)\n"
-		"  -r FPS      frame rate (default 60)\n"
+		"  -r FPS      highest frame rate a viewer may ask for (default 60)\n"
 		"  -g          capture with GDI, never Desktop Duplication\n"
 		"  -v          verbose logging\n");
 }
@@ -258,6 +279,11 @@ bool parse_int(const char *s, int lo, int hi, int *out) {
 } // namespace
 
 int main(int argc, char **argv) {
+	// A support report (session/report/report_cli.hpp), run by the user in
+	// the session: `--report [directory]`.
+	if (argc >= 2 && strcmp(argv[1], "--report") == 0) {
+		return shade::run_report_mode(argc >= 3 ? argv[2] : nullptr);
+	}
 	// The clipboard helper (session/files/files_helper.hpp), which
 	// shade-session starts as the session's user: `-F IN OUT [-v]`, the
 	// pipe handles it inherited.
@@ -407,6 +433,7 @@ int main(int argc, char **argv) {
 	sc.host_name = shade::computer_name();
 	sc.bitrate_ceiling_bps = pc.bitrate_bps;
 	sc.client_scale = client_scale_enabled();
+	sc.max_refresh_hz = (uint32_t)fps;
 
 	// The session's audio (gdp-spec.md §10): its output device, "Remote
 	// Audio (Ghost)", which ghost-audio.dll gives only the sessions
@@ -533,10 +560,8 @@ int main(int argc, char **argv) {
 		service->send(msg);
 		g_stop = true;
 	};
-	hooks.output_size = [&](int *w, int *h, uint32_t *refresh_mhz) {
-		pipeline.output_size(w, h);
-		*refresh_mhz = (uint32_t)fps * 1000;
-	};
+	hooks.output_size = [&](int *w, int *h) { pipeline.output_size(w, h); };
+	hooks.frame_rate_changed = [&](uint32_t hz) { pipeline.set_fps((int)hz); };
 	hooks.output_scale = [&] { return monitor_scale(pipeline.output_rect()); };
 	hooks.clipboard_received = [&](const std::string &text) { clipboard.set_text(text); };
 	hooks.clipboard_text = [&] { return clipboard.current(); };
@@ -568,6 +593,9 @@ int main(int argc, char **argv) {
 		}
 	};
 
+	// Declared first, so it outlives the server: a DiagnosticsRequest it
+	// asked for answers into it.
+	shade::ReportServer reports;
 	shade::SessionServer server(sc, hooks);
 	server_ptr = &server;
 	if (managed) {
@@ -605,6 +633,8 @@ int main(int argc, char **argv) {
 	pipeline.output_size(&w, &h);
 	SHADE_LOG_INFO("listening on UDP port %d, streaming %dx%d at up to %d fps and %d Mbit/s", port, w, h, fps, mbps);
 	SHADE_LOG_INFO("certificate fingerprint %s", cert.sha256.c_str());
+	// `shade-session --report`, run in this session, asks through it.
+	reports.start();
 	if (service) {
 		shade::control::SessionToService msg;
 		msg.mutable_ready()->set_port((uint32_t)port);
@@ -629,12 +659,19 @@ int main(int argc, char **argv) {
 
 	shade::CursorImage last_shape;
 	bool cursor_hidden = false;
+	uint64_t next_idle_check_us = 0;
 	while (!g_stop) {
 		WaitForSingleObject(pipeline.event_handle(), 2);
 		server.poll();
 		// Rate control's frame gate, for the frames the pipeline encodes next.
 		server.frames_skipped(pipeline.take_frames_skipped());
 		pipeline.set_send_allowed(server.video_gate_open());
+		reports.poll(server);
+		// DesktopState (gdp-spec.md §7.13): a change may be reported a little late.
+		if (uint64_t now = gdp::monotonic_us(); now >= next_idle_check_us) {
+			next_idle_check_us = now + kIdleCheckUs;
+			server.set_idle_inhibited(display_required());
+		}
 		std::string copied;
 		if (have_clipboard && clipboard.take_change(&copied)) {
 			server.send_clipboard(copied);

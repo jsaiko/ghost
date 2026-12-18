@@ -349,8 +349,34 @@ What it does now:
   ghost-audio's recording device, in the same sessions.
 - `file` and `file-clipboard` capabilities: files both ways, as the
   session's user (above).
+- The viewer's frame rate (`DisplayDescriptor.refresh_mhz`, §6.2): the
+  hello's, or 60 Hz for none, and a `ResolutionChange`'s, to the nearest
+  whole Hz from 30 to `-r` (60 by default), announced with
+  `DisplaysChanged` and a keyframe. shade-session captures and encodes
+  at it; ghost-idd's modes are all 60 Hz, which is as fast as x264 keeps
+  up anyway (wraith caps its software encoder there too).
+- `DesktopState` (§7.13): `idle_inhibited` while a program holds the
+  display awake (`ES_DISPLAY_REQUIRED`, as a playing video or a
+  presentation asks), checked once a second. Windows keeps one execution
+  state for the whole machine, so on a host with several users it is
+  true while any session holds the display, and may keep a viewer's
+  screen awake for someone else's video.
+- Support reports, as `wraith --report`: run inside the session,
+  `"%ProgramFiles%\ghost\shade\shade-session.exe" --report [DIRECTORY]`
+  writes `ghost-report-<date>-<time>.zip` (default: the desktop) with
+  what the running shade-session negotiated and its rate control's state,
+  the viewer's own report (`DiagnosticsRequest`, §7.11, 5 s to answer),
+  that shade-session's recent log, shade's switches under
+  `HKLM\SOFTWARE\ghost\wrds`, and the system, monitors and display
+  adapters. It asks the running shade-session over
+  `\.\pipe\ghost-shade-report-<session id>` (`session/report/`), which
+  answers only a process in its own Windows session. Nothing is sent
+  anywhere; the logs that cover the whole host (shade.exe's, ghost-wrds',
+  ghost-idd's, ghost-audio's) stay with an administrator.
 
-Not yet: hardware encoders (NVENC, AMF, QSV), the viewer's shared folders (`file-share`: Windows has no FUSE to mount them
+Not yet: hardware encoders (NVENC, AMF, QSV), frame rates above 60 Hz
+(they need ghost-idd modes at them, and an encoder that keeps up), the
+viewer's shared folders (`file-share`: Windows has no FUSE to mount them
 in), a notification when files arrive, and the device redirections.
 
 ## Building
@@ -406,6 +432,10 @@ decision. Dropped in the probe, the loss never reaches QUIC, so it moves
 the parity and the repair keyframes but not the bitrate, and nothing on
 loopback fills the send queue; the bitrate's response to a congested link
 is untested here.
+
+`-H HZ` asks for a frame rate in the hello and `-Y HZ` halfway through;
+the probe answers a `DiagnosticsRequest` (so `--report` run meanwhile
+gets a `client.txt`) and prints each `DesktopState`.
 
 File transfer: `-f FILE` sends a file to the session, `-G DIR` fetches
 the files the session's clipboard holds into `DIR`, and `-C FILE` copies

@@ -67,6 +67,8 @@ public:
 		// Whether a viewer's DisplayDescriptor.scale (§6.2) is passed on
 		// with its size; off, the session keeps its own.
 		bool client_scale = true;
+		// The highest frame rate a viewer may ask for (shade-session -r).
+		uint32_t max_refresh_hz = 60;
 		// With "fec" in effect (§9.7, offered only if listed above): parity
 		// that follows the viewer's loss, a fixed share of the video, or none.
 		FecController::Mode fec_mode = FecController::Mode::kAuto;
@@ -99,18 +101,23 @@ public:
 		std::function<void(bool paused)> refine_paused;
 		std::function<void(const std::vector<uint64_t> &seqs, bool unknown)> frames_lost;
 		// The output size the session reports; asked at accept time.
-		std::function<void(int *width, int *height, uint32_t *refresh_mhz)> output_size;
+		std::function<void(int *width, int *height)> output_size;
+		// The frame rate to capture and encode at, from the viewer's
+		// DisplayDescriptor.refresh_mhz (§6.2) as frame_rate_for() bounds it:
+		// set as a viewer is accepted, before viewer_attached, and when a
+		// ResolutionChange asks for another.
+		std::function<void(uint32_t hz)> frame_rate_changed;
 		// The scale Windows draws the output at (1.0 is 96 DPI); asked at
 		// accept time and every kScalePollUs while a viewer is attached,
 		// since a scale change shows in no frame.
 		std::function<double()> output_scale;
 		std::function<void(const gdp::session::InputEnvelope &)> input;
 		// The viewer wants the output this size (its hello's first display,
-		// or a ResolutionChange), already checked against §7.2, and this DPI
-		// scale in percent (100-500; 0 leaves it as it is). If the output
-		// does change, the frames say so (send_video_frame), and
-		// output_scale the scale. Returns whether it was passed on to
-		// something that may resize the output.
+		// or a ResolutionChange), already checked against §7.2, at the frame
+		// rate in effect, and this DPI scale in percent (100-500; 0 leaves it
+		// as it is). If the output does change, the frames say so
+		// (send_video_frame), and output_scale the scale. Returns whether it
+		// was passed on to something that may resize the output.
 		std::function<bool(uint32_t width, uint32_t height, uint32_t refresh_mhz, uint32_t scale_percent)>
 			resize_requested;
 		// The viewer sent LogoutRequest (§7.10): end the desktop session.
@@ -184,6 +191,22 @@ public:
 	// runs; the frames skipped for it are reported with frames_skipped().
 	bool video_gate_open();
 	void frames_skipped(uint32_t count);
+
+	// Whether something in the desktop holds the display awake (a video
+	// playing, a presentation): sent to the viewer as DesktopState (§7.13)
+	// after SessionAccept and on each change.
+	void set_idle_inhibited(bool inhibited);
+
+	// What a support report (report/) says of the connection: the viewer,
+	// what it negotiated, and the rate control's state now. Plain text.
+	std::string status_text() const;
+	// Asks the viewer for its side of the report (DiagnosticsRequest,
+	// gdp-spec.md §7.11): `done` gets its DiagnosticsReport's text, or a
+	// sentence saying why there is none if the viewer leaves first. False,
+	// and `done` dropped, with no viewer or a request already waiting. The
+	// viewer may never answer: cancel_client_diagnostics() gives up.
+	bool request_client_diagnostics(std::function<void(std::string)> done);
+	void cancel_client_diagnostics() { diagnostics_done_ = nullptr; }
 
 	// Ends the viewer's connection with `code` (gdp-spec.md §12).
 	void close_viewer(uint64_t code);
@@ -270,6 +293,9 @@ private:
 		bool microphone = false;
 		bool file = false;
 		bool file_clipboard = false;
+		// For status_text(): what it negotiated.
+		std::string codec;
+		std::string capabilities;
 	};
 
 	void on_new_connection(std::unique_ptr<gdp::Connection> conn);
@@ -291,6 +317,14 @@ private:
 	// Video pacing from the target and the path's measured rate.
 	void apply_pacing();
 	void send_displays_changed();
+	void send_desktop_state();
+	// The frame rate to run at for a viewer's refresh_mhz (§6.2): the
+	// nearest whole Hz from 30 to max_refresh_hz, or 60 for none.
+	uint32_t frame_rate_for(uint32_t refresh_mhz) const;
+	// Applies a frame rate: frame_rate_changed, if it is new. Returns whether.
+	bool set_frame_rate(uint32_t hz);
+	// The viewer and what it negotiated, a line each, for status_text().
+	std::string viewer_summary() const;
 	// Passes a size and scale the viewer asked for to resize_requested, if
 	// §7.2 allows the size and they aren't the output's already. Returns
 	// whether it did.
@@ -308,6 +342,11 @@ private:
 	std::unique_ptr<Viewer> viewer_;
 	CursorImage cursor_; // the latest shape, resent to each new viewer
 	bool have_cursor_ = false;
+	std::function<void(std::string)> diagnostics_done_;
+	bool idle_inhibited_ = false;
+	// The last viewer accepted, and when it left: for status_text() once
+	// it's gone.
+	std::string last_viewer_;
 };
 
 } // namespace shade

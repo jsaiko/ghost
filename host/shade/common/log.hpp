@@ -9,6 +9,9 @@
 
 #include <sal.h>
 
+#include <cstddef>
+#include <string>
+
 namespace shade {
 
 enum class LogLevel {
@@ -22,6 +25,12 @@ enum class LogLevel {
 void log_init(LogLevel level);
 
 bool log_enabled(LogLevel level);
+
+// The last lines written (about kLogRecentBytes of them), oldest first: what
+// a support report (shade-session --report) includes of this process's log,
+// which goes wherever its stderr does.
+constexpr size_t kLogRecentBytes = 256 * 1024;
+std::string log_recent();
 
 void log_write(LogLevel level, const char *file, int line, _Printf_format_string_ const char *fmt, ...);
 
