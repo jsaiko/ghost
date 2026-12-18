@@ -142,6 +142,12 @@ void Connection::fill_common(T& s, unsigned groups) const
         s.ColorDepth = 32;
         s.HRes = static_cast<USHORT>(request_.width ? request_.width : 1920);
         s.VRes = static_cast<USHORT>(request_.height ? request_.height : 1080);
+        // The features a client turns on, as an RDP client's experience
+        // settings do. Font smoothing is opt-in: without it Windows draws
+        // the session's text with no anti-aliasing at all, which lossless
+        // refinement then shows exactly. Composition is always on since
+        // Windows 8, but asked for as RDP clients do.
+        s.PerformanceFlags = WTS_PERF_ENABLE_FONT_SMOOTHING | WTS_PERF_ENABLE_DESKTOP_COMPOSITION;
     }
 
     if (groups & kGroupInput) {
