@@ -1,0 +1,86 @@
+// SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
+// SPDX-License-Identifier: GPL-3.0-only
+
+// shade-session <-> its clipboard helper (shade-session -F, running as the
+// session's user), over two anonymous pipes the helper inherits. Frames are
+// a u32 LE length, then the message. Never leaves the host.
+//
+// The helper puts the viewer's copied files on the session's clipboard as
+// Explorer's virtual files, and reads them through shade-session when a
+// paste wants their bytes. Its requests are one at a time: it sends one
+// and waits for the answer before the next (every call Explorer makes into
+// the clipboard's object comes in on the helper's one COM thread).
+//
+// The helper runs as the user, so shade-session treats everything it sends
+// as the user's own say: it can ask only for the files of lists the viewer
+// sent, which are the user's anyway.
+syntax = "proto3";
+
+package shade.files;
+
+// shade-session -> helper.
+message ToHelper {
+  oneof msg {
+    Offer offer = 1;
+    Withdraw withdraw = 2;
+    ReadReply read = 3;
+    ListingReply listing = 4;
+  }
+}
+
+// Put this list on the clipboard, in place of what is there.
+message Offer {
+  bytes list = 1;  // a gdp.session.FileList, as the viewer sent it
+}
+
+// Take the offer off the clipboard if it is still there.
+message Withdraw {}
+
+// The answer to a Read: bytes, or the end of the file, or a failure.
+message ReadReply {
+  bytes data = 1;
+  bool end = 2;
+  bool failed = 3;
+}
+
+// The answer to a Listing.
+message ListingReply {
+  bool ok = 1;
+  repeated bytes frames = 2;  // gdp.session.FileListing each
+}
+
+// helper -> shade-session.
+message FromHelper {
+  oneof msg {
+    Open open = 1;
+    Read read = 2;
+    Close close = 3;
+    Listing listing = 4;
+  }
+}
+
+// Starts reading entry `index` of list `list_id` from `offset`, as
+// `handle`, a number of the helper's. No answer.
+message Open {
+  uint64 handle = 1;
+  uint64 list_id = 2;
+  uint32 index = 3;
+  uint64 offset = 4;
+}
+
+// The next bytes of `handle`, at most `max`: answered with a ReadReply.
+message Read {
+  uint64 handle = 1;
+  uint32 max = 2;
+}
+
+// Done with `handle`; whatever is left of it is cancelled. No answer.
+message Close {
+  uint64 handle = 1;
+}
+
+// What is in folder `index` of list `list_id`: answered with a ListingReply.
+message Listing {
+  uint64 list_id = 1;
+  uint32 index = 2;
+}

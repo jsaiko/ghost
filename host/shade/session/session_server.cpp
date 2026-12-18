@@ -7,6 +7,7 @@
 #include "gdp/clock.hpp"
 #include "gdp/datagram.hpp"
 #include "gdp/error_codes.hpp"
+#include "gdp/file_transfer.hpp"
 #include "gdp/negotiation.hpp"
 #include "gdp/refine.hpp"
 #include "gdp/version.hpp"
@@ -37,6 +38,9 @@ constexpr uint64_t kResizeAnswerUs = 3'000'000;
 // Windows applies a new one a moment after the layout that asked for it,
 // and nothing in the frames shows it.
 constexpr uint64_t kScalePollUs = 250'000;
+// File data goes out only while no video datagram has waited longer than
+// this to leave (§7.12: never a queue in front of the video).
+constexpr uint64_t kFileQueueAgeUs = 5'000;
 
 // The DPI scale in percent to ask for with a viewer's size (§6.2): its
 // scale in Windows's 25% steps, kept to 100%..500% (Windows has no lower
@@ -293,8 +297,15 @@ void SessionServer::accept_viewer(Pending *p, const gs::SessionHello &hello, con
 
 	std::vector<std::string> offered_caps(hello.capabilities().begin(), hello.capabilities().end());
 	std::vector<std::string> caps = gdp::negotiate_capabilities(offered_caps, config_.capabilities);
+	// §7.12: file-clipboard builds on file and clipboard; it isn't in
+	// effect without them, whatever either side lists.
+	if (!gdp::has_capability(caps, gdp::kCapabilityFile) || !gdp::has_capability(caps, gdp::kCapabilityClipboard)) {
+		caps.erase(std::remove(caps.begin(), caps.end(), std::string(gdp::kCapabilityFileClipboard)), caps.end());
+	}
 	v->bt709 = gdp::has_capability(caps, gdp::kCapabilityColor);
 	v->clipboard = gdp::has_capability(caps, gdp::kCapabilityClipboard);
+	v->file = gdp::has_capability(caps, gdp::kCapabilityFile);
+	v->file_clipboard = gdp::has_capability(caps, gdp::kCapabilityFileClipboard);
 	v->microphone = config_.microphone && gdp::has_capability(caps, gdp::kCapabilityMicrophone);
 	v->refine = gdp::has_capability(caps, gdp::kCapabilityRefine);
 
@@ -358,6 +369,16 @@ void SessionServer::accept_viewer(Pending *p, const gs::SessionHello &hello, con
 	// Pace datagrams at twice the ceiling: keyframes go out smoothly instead
 	// of overflowing a slower hop's buffer, ordinary frames see no delay.
 	v->conn->set_pacing_rate((uint64_t)config_.bitrate_ceiling_bps / 8 * 2);
+	// §7.12: the viewer opens a "file" stream per file, four at once.
+	if (v->file) {
+		v->conn->on_stream = [this](std::unique_ptr<gdp::Stream> stream) {
+			if (viewer_ && !viewer_->closed && hooks_.stream_opened) {
+				hooks_.stream_opened(std::move(stream));
+			}
+			// Otherwise dropped here, which resets it.
+		};
+		v->conn->allow_streams(gdp::kFileStreamsAtOnce);
+	}
 	v->clock.reset();
 	v->accepted = true;
 	send_control(env);
@@ -382,6 +403,9 @@ void SessionServer::accept_viewer(Pending *p, const gs::SessionHello &hello, con
 		terms.bt709 = v->bt709;
 		terms.refine = v->refine;
 		terms.network_profile = (int)hello.network_profile();
+		terms.clipboard = v->clipboard;
+		terms.file = v->file;
+		terms.file_clipboard = v->file_clipboard;
 		hooks_.viewer_attached(terms);
 	}
 	// §6.2: the first display entry asks for a size, as a ResolutionChange.
@@ -467,6 +491,11 @@ void SessionServer::on_control(const gs::ControlEnvelope &env) {
 	} else if (env.has_logout_request()) {
 		if (hooks_.logout_requested) {
 			hooks_.logout_requested();
+		}
+	} else if (env.has_file_list()) {
+		// §7.12: the viewer's copied files, only with file-clipboard.
+		if (viewer_->file_clipboard && hooks_.file_list_received) {
+			hooks_.file_list_received(env.file_list());
 		}
 	}
 	// Anything else is ignored (§7.1).
@@ -622,6 +651,37 @@ void SessionServer::send_clipboard(const std::string &text) {
 	env.mutable_clipboard()->set_mime_type(gdp::kClipboardMimeText);
 	env.mutable_clipboard()->set_data(text);
 	send_control(env);
+}
+
+void SessionServer::send_file_list(const gs::FileList &list) {
+	if (!active() || viewer_->closed || !viewer_->file || !viewer_->clipboard) {
+		return;
+	}
+	gs::ControlEnvelope env;
+	*env.mutable_file_list() = list;
+	send_control(env);
+}
+
+void SessionServer::send_file_fetch(const gs::FileFetch &fetch) {
+	if (!active() || viewer_->closed || !viewer_->file_clipboard) {
+		return;
+	}
+	gs::ControlEnvelope env;
+	*env.mutable_file_fetch() = fetch;
+	send_control(env);
+}
+
+uint32_t SessionServer::rtt_us() const {
+	return active() && !viewer_->closed ? viewer_->conn->rtt_us() : 0;
+}
+
+bool SessionServer::send_queue_clear() const {
+	if (!active() || viewer_->closed) {
+		return true;
+	}
+	// The oldest datagram still waiting to go: past a few milliseconds, the
+	// path is full and file data would only add to the wait.
+	return viewer_->conn->datagram_stats().oldest_queued_age_us < kFileQueueAgeUs;
 }
 
 void SessionServer::send_audio(const std::vector<uint8_t> &packet, int64_t capture_us) {

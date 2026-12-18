@@ -6,6 +6,9 @@
 #include "common/log.hpp"
 #include "common/win_util.hpp"
 #include "gdp/clipboard.hpp"
+#include "session/files/files_helper.hpp"
+
+#include <shellapi.h>
 
 #include <cstring>
 
@@ -143,9 +146,27 @@ bool WinClipboard::open() {
 }
 
 void WinClipboard::read() {
+	// The viewer's own files, which the clipboard helper offers: nothing
+	// copied here, and nothing to send back.
+	static const UINT client_files = RegisterClipboardFormatW(kClientFilesFormat);
+	if (IsClipboardFormatAvailable(client_files)) {
+		return;
+	}
 	if (!open()) {
 		SHADE_LOG_DEBUG("clipboard: cannot open it: %s", win_error_text(GetLastError()).c_str());
 		return;
+	}
+	std::vector<std::string> files;
+	if (HDROP drop = static_cast<HDROP>(GetClipboardData(CF_HDROP))) {
+		UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+		for (UINT i = 0; i < count; i++) {
+			UINT len = DragQueryFileW(drop, i, nullptr, 0);
+			std::wstring path(len + 1, L'\0');
+			path.resize(DragQueryFileW(drop, i, path.data(), len + 1));
+			if (!path.empty()) {
+				files.push_back(to_utf8(path));
+			}
+		}
 	}
 	std::wstring wide;
 	bool too_big = false;
@@ -171,6 +192,10 @@ void WinClipboard::read() {
 	if (text != text_) {
 		text_ = std::move(text);
 		changed_ = true;
+	}
+	if (files != files_) {
+		files_ = std::move(files);
+		files_changed_ = true;
 	}
 }
 
@@ -212,6 +237,21 @@ bool WinClipboard::take_change(std::string *text) {
 std::string WinClipboard::current() {
 	std::lock_guard<std::mutex> lock(mutex_);
 	return text_;
+}
+
+bool WinClipboard::take_files_change(std::vector<std::string> *paths) {
+	std::lock_guard<std::mutex> lock(mutex_);
+	if (!files_changed_) {
+		return false;
+	}
+	files_changed_ = false;
+	*paths = files_;
+	return true;
+}
+
+std::vector<std::string> WinClipboard::current_files() {
+	std::lock_guard<std::mutex> lock(mutex_);
+	return files_;
 }
 
 void WinClipboard::set_text(const std::string &text) {

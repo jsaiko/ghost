@@ -5,7 +5,7 @@
 // port, connections held pending until their SessionHello's token checks
 // out (§6.3), one viewer at a time with take-over (§6.4), the handshake
 // (§6.5-§6.7), the control and input streams, video sent as sliced
-// datagrams (§9), and audio (§10).
+// datagrams (§9), audio (§10), and the streams file transfer opens (§7.12).
 //
 // Which tokens are good is the caller's: a static token for a session
 // started by hand (§6.11), a lobby-minted one (§4.8) under the service.
@@ -30,6 +30,8 @@
 namespace gdp::session {
 class ControlEnvelope;
 class DisplayDescriptor;
+class FileFetch;
+class FileList;
 class InputEnvelope;
 class SessionHello;
 class StatsReport;
@@ -66,6 +68,9 @@ public:
 		bool bt709 = false;      // "color" in effect
 		bool refine = false;     // "refine" in effect: every payload a §9.5 container
 		int network_profile = 0; // its hello's gdp::session::NetworkProfile
+		bool clipboard = false;      // "clipboard" in effect
+		bool file = false;           // "file" in effect: its streams come to stream_opened
+		bool file_clipboard = false; // "file-clipboard" in effect (with "file" and "clipboard")
 	};
 
 	// What the session does with a viewer: the video pipeline and input.
@@ -108,6 +113,11 @@ public:
 		// packets' seq starts at 0, and one of its Opus packets.
 		std::function<void()> microphone_reset;
 		std::function<void(uint16_t seq, const uint8_t *data, size_t len)> microphone_packet;
+		// With "file" in effect (§7.12): a "file" stream the viewer opened,
+		// whose StreamOpen hasn't been read. Unset, it is reset.
+		std::function<void(std::unique_ptr<gdp::Stream>)> stream_opened;
+		// With "file-clipboard" in effect: the viewer's copied files.
+		std::function<void(const gdp::session::FileList &)> file_list_received;
 	};
 
 	SessionServer(Config config, Hooks hooks);
@@ -136,6 +146,18 @@ public:
 	// One Opus packet of Config::audio's format (§10), ahead of any video
 	// waiting to go. `capture_us` is gdp::monotonic_us() at its capture.
 	void send_audio(const std::vector<uint8_t> &packet, int64_t capture_us);
+
+	// The files copied in this session (§7.12): sent if "file" and
+	// "clipboard" are in effect.
+	void send_file_list(const gdp::session::FileList &list);
+	// Asks the viewer for one of its copied files' bytes or a folder's
+	// listing (§7.12, "file-clipboard").
+	void send_file_fetch(const gdp::session::FileFetch &fetch);
+	// The viewer's connection's RTT, µs (0 without one), and whether the
+	// video's datagrams are going out as fast as they come: what file data
+	// paces itself by, so it never queues in front of the video.
+	uint32_t rtt_us() const;
+	bool send_queue_clear() const;
 
 	// Ends the viewer's connection with `code` (gdp-spec.md §12).
 	void close_viewer(uint64_t code);
@@ -200,6 +222,8 @@ private:
 		gdp::ClipboardEcho clipboard_echo;
 		uint16_t next_audio_seq = 0;
 		bool microphone = false;
+		bool file = false;
+		bool file_clipboard = false;
 	};
 
 	void on_new_connection(std::unique_ptr<gdp::Connection> conn);

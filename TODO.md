@@ -73,6 +73,20 @@ Limitations section.
   Windows drive list and hidden attribute are compiled (MinGW), not run;
   macOS's `UF_HIDDEN` and `/Volumes` not even compiled.
 
+## shade
+
+- File transfer (`host/shade/session/files/`) is tested only with
+  shade-session started by hand, as the signed-in user, against
+  shade-probe: a 5 MiB upload (and a second one numbered), fetching an
+  Explorer copy (a folder's contents listed), and the viewer's copy
+  pasted in a real Explorer window through the clipboard helper.
+  Untested under the service: SYSTEM acting as the user through
+  `WTSQueryUserToken`, the helper started with `CreateProcessAsUserW` and
+  the user's environment, the Downloads folder of that token, a viewer
+  attached before sign-in. Untested with spectre: drag and drop, files
+  over 4 GiB, cancelling, a disconnect mid-paste, the lock screen or UAC
+  coming up during a paste, Win+V's history.
+
 ## Client
 
 - FEC (gdp-spec.md §9.7) has run on the netem harness only, on x86 with

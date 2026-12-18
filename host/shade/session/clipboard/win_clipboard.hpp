@@ -1,8 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
-// The session's clipboard, text only (gdp-spec.md §7.9): what is copied
-// here, for the viewer, and what is copied there, put on it.
+// The session's clipboard (gdp-spec.md §7.9): text copied here, for the
+// viewer, and text copied there, put on it; and the files copied here in
+// Explorer (CF_HDROP), whose list goes to the viewer instead (§7.12). The
+// viewer's own copied files go on the clipboard from the clipboard helper
+// (files/files_helper.hpp), whose offer this ignores: it is no copy made
+// here.
 //
 // On a thread of its own with a message-only window, the clipboard
 // format listener (WM_CLIPBOARDUPDATE): the threads that follow the input
@@ -20,6 +24,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace shade {
 
@@ -38,6 +43,10 @@ public:
 	// whether it changed since the last call. Any thread.
 	bool take_change(std::string *text);
 	std::string current();
+	// The same for the paths of the files it holds (UTF-8, absolute; none
+	// when it holds no files).
+	bool take_files_change(std::vector<std::string> *paths);
+	std::vector<std::string> current_files();
 
 	// Puts `text` (wire form) on the clipboard, on the clipboard thread.
 	// Any thread.
@@ -55,6 +64,8 @@ private:
 	std::mutex mutex_;
 	std::string text_; // what the clipboard held, last read
 	bool changed_ = false;
+	std::vector<std::string> files_;
+	bool files_changed_ = false;
 	std::string pending_; // for write(), from set_text()
 };
 

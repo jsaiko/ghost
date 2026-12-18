@@ -20,9 +20,15 @@
 // 150%), -l to offer lossless refinement (gdp-spec.md §7.8) and
 // report how much of the output the overlay plane ends up covering exactly,
 // -Z (with -l) to pause refinement at half time and resume at three quarters.
+//
+// File transfer (gdp-spec.md §7.12): -f FILE sends FILE to the session, as
+// a drop on spectre's window does; -G DIR fetches the files the session's
+// clipboard holds into DIR; -C FILE copies FILE on the viewer's side
+// (file-clipboard), so that a paste in the session reads it from the probe.
 
 #include "gdp/clock.hpp"
 #include "gdp/datagram.hpp"
+#include "gdp/file_transfer.hpp"
 #include "gdp/framing.hpp"
 #include "gdp/lobby_client.hpp"
 #include "gdp/refine.hpp"
@@ -35,7 +41,13 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <memory>
 #include <string>
+#include <vector>
 
 namespace gs = gdp::session;
 
@@ -45,7 +57,8 @@ void usage() {
 	fprintf(stderr,
 		"usage: shade-probe -h HOST -p PORT -P SHA256 -t TOKEN [-s SECONDS] [-o FILE] [-m] [-r WxH[@S]] [-R WxH[@S]]\n"
 		"       shade-probe -h HOST -L LOBBY_PORT -K LOBBY_SHA256 -u USER [-s SECONDS] [-o FILE] [-m] [-r WxH[@S]] [-R WxH[@S]]\n"
-		"         (password in SHADE_PROBE_PASSWORD)\n");
+		"         (password in SHADE_PROBE_PASSWORD)\n"
+		"       file transfer: [-f FILE] [-G DIR] [-C FILE]\n");
 }
 
 struct Target {
@@ -105,6 +118,245 @@ bool lobby_login(const std::string &host, uint16_t port, const std::string &pin,
 	return ok;
 }
 
+// What -f, -G and -C ask for.
+struct FileOptions {
+	std::string send;      // -f
+	std::string fetch_dir; // -G
+	std::string copy;      // -C
+	bool any() const { return !send.empty() || !fetch_dir.empty() || !copy.empty(); }
+};
+
+// UTF-8 to a path and back.
+std::filesystem::path upath(const std::string &utf8) {
+	int n = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), (int)utf8.size(), nullptr, 0);
+	std::wstring w((size_t)n, L'\0');
+	MultiByteToWideChar(CP_UTF8, 0, utf8.data(), (int)utf8.size(), w.data(), n);
+	return std::filesystem::path(w);
+}
+
+std::string utf8(const std::filesystem::path &p) {
+	const std::wstring &w = p.native();
+	int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+	std::string s((size_t)n, '\0');
+	WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
+	return s;
+}
+
+bool read_whole(const std::string &path, std::vector<uint8_t> *out) {
+	std::ifstream in(upath(path), std::ios::binary);
+	if (!in) {
+		return false;
+	}
+	out->assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+	return true;
+}
+
+// The probe's end of file transfer: one "file" stream per upload, fetch or
+// answer, each a StreamOpen and then the exchange §7.12 gives it.
+class FileProbe {
+public:
+	explicit FileProbe(FileOptions options) : options_(std::move(options)) {}
+
+	// The session accepted "file" (and, for -G and -C, the rest).
+	void start(gdp::Connection *conn, gdp::Stream *control) {
+		conn_ = conn;
+		if (!options_.send.empty()) {
+			upload();
+		}
+		if (!options_.copy.empty()) {
+			copy_name_ = utf8(upath(options_.copy).filename());
+			if (!read_whole(options_.copy, &copy_bytes_)) {
+				fprintf(stderr, "file: cannot read %s\n", options_.copy.c_str());
+				failures_++;
+				return;
+			}
+			gs::ControlEnvelope env;
+			gs::FileList *list = env.mutable_file_list();
+			list->set_list_id(1);
+			gs::FileListEntry *e = list->add_files();
+			e->set_name(copy_name_);
+			e->set_size(copy_bytes_.size());
+			control->send_message(env);
+			printf("file: copied %s (%zu bytes) on the viewer's side\n", copy_name_.c_str(), copy_bytes_.size());
+		}
+	}
+
+	void on_file_list(const gs::FileList &list) {
+		printf("file: the session's clipboard holds %d entries (list %llu)\n", list.files_size(),
+			(unsigned long long)list.list_id());
+		if (options_.fetch_dir.empty()) {
+			return;
+		}
+		for (int i = 0; i < list.files_size(); i++) {
+			const gs::FileListEntry &e = list.files(i);
+			if (e.parent() != 0 || e.directory()) {
+				continue;
+			}
+			fetch(list.list_id(), (uint32_t)i, e.name());
+		}
+	}
+
+	void on_file_fetch(const gs::FileFetch &fetch) {
+		fetches_++;
+		auto stream = conn_->open_stream();
+		gs::StreamOpen open;
+		open.set_kind(gdp::kStreamKindFile);
+		gs::FileOpen fo;
+		fo.mutable_answer()->set_fetch_id(fetch.fetch_id());
+		open.set_params(fo.SerializeAsString());
+		stream->send_message(open);
+		gs::FileReply reply;
+		if (fetch.listing() || fetch.list_id() != 1 || fetch.index() != 0 || copy_bytes_.empty()) {
+			reply.mutable_refused()->set_code(gs::FILE_ERROR_GONE);
+			stream->send_message(reply);
+			stream->send(nullptr, 0, true);
+		} else {
+			uint64_t size = copy_bytes_.size();
+			uint64_t offset = std::min<uint64_t>(fetch.offset(), size);
+			uint64_t len = fetch.length() == 0 ? size - offset : std::min<uint64_t>(fetch.length(), size - offset);
+			auto *s = reply.mutable_sending();
+			s->set_name(copy_name_);
+			s->set_size(len);
+			s->set_offset(offset);
+			s->set_file_size(size);
+			stream->send_message(reply);
+			stream->send(copy_bytes_.data() + offset, (size_t)len, true);
+			answered_bytes_ += len;
+			printf("file: the session fetched %s bytes %llu-%llu\n", copy_name_.c_str(), (unsigned long long)offset,
+				(unsigned long long)(offset + len));
+		}
+		held_.push_back(std::move(stream));
+	}
+
+	// Prints what came of it; how many things failed.
+	int report() const {
+		if (!options_.copy.empty()) {
+			printf("file: answered %d fetch(es), %llu bytes\n", fetches_, (unsigned long long)answered_bytes_);
+		}
+		return failures_ + (int)pending_;
+	}
+
+private:
+	void upload() {
+		std::vector<uint8_t> bytes;
+		if (!read_whole(options_.send, &bytes)) {
+			fprintf(stderr, "file: cannot read %s\n", options_.send.c_str());
+			failures_++;
+			return;
+		}
+		std::string name = utf8(upath(options_.send).filename());
+		auto data = std::make_shared<std::vector<uint8_t>>(std::move(bytes));
+		auto stream = conn_->open_stream();
+		gdp::Stream *s = stream.get();
+		gs::StreamOpen open;
+		open.set_kind(gdp::kStreamKindFile);
+		gs::FileOpen fo;
+		fo.mutable_offer()->set_name(name);
+		fo.mutable_offer()->set_size(data->size());
+		open.set_params(fo.SerializeAsString());
+		s->send_message(open);
+		auto reader = std::make_shared<gdp::FrameReader>();
+		pending_++;
+		s->on_data = [this, s, reader, data, name](const uint8_t *d, size_t len) {
+			s->consume(len);
+			gs::FileReply reply;
+			reader->feed_and_drain(d, len, &reply, [&] {
+				if (reply.has_accepted()) {
+					printf("file: the session accepted %s; sending %zu bytes\n", name.c_str(), data->size());
+					s->send(data->data(), data->size(), true);
+				} else if (reply.has_saved()) {
+					printf("file: saved as \"%s\" in %s\n", reply.saved().name().c_str(),
+						reply.saved().directory().c_str());
+					pending_--;
+				} else {
+					fprintf(stderr, "file: %s: %s with code %d\n", name.c_str(),
+						reply.has_refused() ? "refused" : "failed",
+						reply.has_refused() ? (int)reply.refused().code() : (int)reply.failed().code());
+					pending_--;
+					failures_++;
+				}
+				return true;
+			});
+		};
+		s->on_reset = [this, name](uint64_t code) {
+			fprintf(stderr, "file: %s: the stream was reset (%llu)\n", name.c_str(), (unsigned long long)code);
+		};
+		held_.push_back(std::move(stream));
+	}
+
+	void fetch(uint64_t list_id, uint32_t index, const std::string &name) {
+		auto stream = conn_->open_stream();
+		gdp::Stream *s = stream.get();
+		gs::StreamOpen open;
+		open.set_kind(gdp::kStreamKindFile);
+		gs::FileOpen fo;
+		fo.mutable_request()->set_list_id(list_id);
+		fo.mutable_request()->set_index(index);
+		open.set_params(fo.SerializeAsString());
+		s->send_message(open);
+		s->send(nullptr, 0, true);
+		struct State {
+			gdp::FrameThenRawReader reader{gdp::kMaxFileOpenFrameSize};
+			std::ofstream out;
+			uint64_t size = 0;
+			uint64_t got = 0;
+			bool ok = false;
+		};
+		auto st = std::make_shared<State>();
+		pending_++;
+		std::filesystem::path path = upath(options_.fetch_dir) / upath(name);
+		s->on_data = [this, s, st, path, name](const uint8_t *d, size_t len) {
+			s->consume(len);
+			bool was_framed = st->reader.state() == gdp::FrameThenRawReader::State::kFramed;
+			if (st->reader.feed(d, len) != gdp::FrameThenRawReader::State::kFramed) {
+				return;
+			}
+			if (!was_framed) {
+				gs::FileReply reply;
+				if (!reply.ParseFromString(st->reader.frame()) || !reply.has_sending()) {
+					fprintf(stderr, "file: fetching %s: refused (%d)\n", name.c_str(),
+						reply.has_refused() ? (int)reply.refused().code() : -1);
+					return;
+				}
+				st->size = reply.sending().size();
+				st->out.open(path, std::ios::binary);
+				st->ok = true;
+			}
+			std::vector<uint8_t> raw = st->reader.take_data();
+			st->got += raw.size();
+			st->out.write(reinterpret_cast<const char *>(raw.data()), (std::streamsize)raw.size());
+		};
+		s->on_fin = [this, st, path, name] {
+			st->out.close();
+			pending_--;
+			if (st->ok && st->got == st->size) {
+				printf("file: fetched %s (%llu bytes) into %s\n", name.c_str(), (unsigned long long)st->got,
+					utf8(path).c_str());
+			} else {
+				fprintf(stderr, "file: fetching %s failed: %llu of %llu bytes\n", name.c_str(),
+					(unsigned long long)st->got, (unsigned long long)st->size);
+				failures_++;
+			}
+		};
+		s->on_reset = [this, name](uint64_t code) {
+			fprintf(stderr, "file: fetching %s: reset (%llu)\n", name.c_str(), (unsigned long long)code);
+			pending_--;
+			failures_++;
+		};
+		held_.push_back(std::move(stream));
+	}
+
+	FileOptions options_;
+	gdp::Connection *conn_ = nullptr;
+	std::vector<std::unique_ptr<gdp::Stream>> held_;
+	std::string copy_name_;
+	std::vector<uint8_t> copy_bytes_;
+	int fetches_ = 0;
+	uint64_t answered_bytes_ = 0;
+	int failures_ = 0;
+	int pending_ = 0;
+};
+
 // A size and scale to ask for: in the hello, or as a ResolutionChange halfway
 // through. A scale of 0 is none.
 struct SizeRequests {
@@ -120,6 +372,7 @@ bool parse_size(const char *v, uint32_t *w, uint32_t *h, double *scale) {
 }
 
 int run_session(const Target &target, int seconds, const std::string &out_path, bool move_pointer, bool refine,
+	const FileOptions &file_options,
 	bool pause_refine,
 	const SizeRequests &sizes) {
 	FILE *out = nullptr;
@@ -144,6 +397,7 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 	// After a DisplaysChanged: report the next frame (§7.2: a keyframe).
 	bool report_next_frame = false;
 	bool sent_change = false;
+	FileProbe files(file_options);
 	// With -l: the overlay plane (§9.6), as which pixels are set, and what
 	// built it.
 	uint32_t out_width = 0, out_height = 0;
@@ -190,6 +444,17 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 							printf(" %s", c.c_str());
 						}
 						printf("\n");
+						if (file_options.any()) {
+							bool file = false;
+							for (const auto &c : a.capabilities()) {
+								file = file || c == gdp::kCapabilityFile;
+							}
+							if (file) {
+								files.start(conn.get(), control);
+							} else {
+								fprintf(stderr, "file: the session didn't accept \"file\"\n");
+							}
+						}
 						if (move_pointer) {
 							gs::InputEnvelope ie;
 							ie.set_client_time_us(gdp::monotonic_us());
@@ -208,6 +473,12 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 						printf("displays changed: %ux%u, scale %.2f\n", d.width(), d.height(), d.scale());
 						size_plane(d.width(), d.height());
 						report_next_frame = true;
+					} else if (env.has_file_list()) {
+						files.on_file_list(env.file_list());
+					} else if (env.has_file_fetch()) {
+						files.on_file_fetch(env.file_fetch());
+					} else if (env.has_clipboard()) {
+						printf("clipboard: %zu bytes of text\n", env.clipboard().data().size());
 					}
 					return true;
 				});
@@ -219,6 +490,11 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 			hello->add_capabilities("color");
 			if (refine) {
 				hello->add_capabilities(gdp::kCapabilityRefine);
+			}
+			if (file_options.any()) {
+				hello->add_capabilities(gdp::kCapabilityFile);
+				hello->add_capabilities("clipboard");
+				hello->add_capabilities(gdp::kCapabilityFileClipboard);
 			}
 			hello->add_decoders("software");
 			hello->set_client_name("shade-probe");
@@ -357,6 +633,9 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 		}
 		printf("wrote %s\n", out_path.c_str());
 		exit_code = frames ? 0 : 1;
+		if (file_options.any() && files.report() != 0) {
+			exit_code = 1;
+		}
 	}
 	if (conn && conn->state() != gdp::ConnectionState::kShutdown) {
 		conn->close(0);
@@ -382,6 +661,7 @@ int main(int argc, char **argv) {
 	bool refine = false;
 	bool pause_refine = false;
 	SizeRequests sizes;
+	FileOptions file_options;
 	for (int i = 1; i < argc; ++i) {
 		std::string a = argv[i];
 		const char *v = i + 1 < argc ? argv[i + 1] : nullptr;
@@ -407,6 +687,12 @@ int main(int argc, char **argv) {
 			refine = true;
 		} else if (a == "-Z") {
 			pause_refine = true;
+		} else if (a == "-f" && v) {
+			file_options.send = v, ++i;
+		} else if (a == "-G" && v) {
+			file_options.fetch_dir = v, ++i;
+		} else if (a == "-C" && v) {
+			file_options.copy = v, ++i;
 		} else if (a == "-m") {
 			move_pointer = true;
 		} else if (a == "-r" && parse_size(v, &sizes.hello_width, &sizes.hello_height, &sizes.hello_scale)) {
@@ -442,5 +728,5 @@ int main(int argc, char **argv) {
 		usage();
 		return 2;
 	}
-	return run_session(target, seconds, out_path, move_pointer, refine, pause_refine, sizes);
+	return run_session(target, seconds, out_path, move_pointer, refine, file_options, pause_refine, sizes);
 }

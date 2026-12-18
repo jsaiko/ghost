@@ -184,7 +184,39 @@ position shade-session sends, with no second, lagging copy in the picture.
 Text copied on either side reaches the other's clipboard (`clipboard`,
 gdp-spec.md §7.9; `session/clipboard/win_clipboard.hpp`): shade-session
 watches the session's clipboard with a format listener and puts the
-viewer's text on it as `CF_UNICODETEXT`. Text only, so far.
+viewer's text on it as `CF_UNICODETEXT`.
+
+Files go both ways too (`file` and `file-clipboard`, gdp-spec.md §7.12;
+`session/files/`), as with wraith:
+
+- What the viewer sends (a drop on spectre's window) goes to the user's
+  Downloads folder: written to a hidden `.ghost-receiving-*` file there by
+  a thread of its own, then renamed into place by handle without
+  replacing anything (`name (1).ext` when the name is taken). A name
+  Windows can't hold (`a:b`, `NUL`, a trailing dot) is refused, not
+  changed. A transfer cancelled or cut off is deleted.
+- What the user copies in Explorer (`CF_HDROP`) goes to the viewer as a
+  `FileList`, folders' contents included, and each file is read when the
+  viewer asks, on a thread of its own, paced so it never queues in front
+  of the video.
+- What the viewer copies can be pasted in the session: its list goes on
+  the session's clipboard as Explorer's virtual files
+  (`FILEGROUPDESCRIPTORW`, `FILECONTENTS`), and each file is fetched from
+  the viewer as Explorer reads it.
+
+shade-session runs as SYSTEM, and a path on the clipboard is anyone's to
+choose, so every file operation is done impersonating the user signed in
+to the session (`WTSQueryUserToken`, `session/files/user_token.hpp`):
+the viewer reads only what the user could, and what it sends is theirs.
+Before anyone has signed in, offers are refused. The virtual files can't
+come from SYSTEM either -- Explorer reads them by calling into the
+clipboard's object over COM -- so shade-session starts itself again as
+the user, `shade-session -F`, a clipboard helper that holds the offer and
+reads through shade-session over a pipe (`session/files/files_helper.hpp`,
+`proto/shade_files.proto`). It is started with the first list, tied to
+shade-session by a job object, and ends with the viewer. `FileTransfer` =
+0 under `HKLM\SOFTWARE\ghost\wrds` turns file transfer off for sessions
+started afterwards.
 
 Not yet: encoding from the swap chain here instead of capturing it again.
 
@@ -298,11 +330,12 @@ What it does now:
   stereo, 10 ms packets), in sessions ghost-wrds created.
 - `microphone` capability: the viewer's microphone, decoded into
   ghost-audio's recording device, in the same sessions.
+- `file` and `file-clipboard` capabilities: files both ways, as the
+  session's user (above).
 
-Not yet: hardware encoders (NVENC, AMF, QSV), file
-transfer, FEC, rate adaptation, and the device redirections. Those that
-act as the user (clipboard, files, drives) will need a helper running as
-them beside the SYSTEM `shade-session`.
+Not yet: hardware encoders (NVENC, AMF, QSV), FEC, rate adaptation, the
+viewer's shared folders (`file-share`: Windows has no FUSE to mount them
+in), a notification when files arrive, and the device redirections.
 
 ## Building
 
@@ -348,3 +381,11 @@ shade-probe -h 127.0.0.1 -p 47100 -P FINGERPRINT -t SECRET -s 5 -o out.h264
 and their rate, and writes the video as an Annex B `.h264` file. With
 `-l` it offers lossless refinement and reports how much of the output
 the overlay plane ends up covering exactly; `-Z` adds a pause and resume.
+
+File transfer: `-f FILE` sends a file to the session, `-G DIR` fetches
+the files the session's clipboard holds into `DIR`, and `-C FILE` copies
+a file on the viewer's side, which a paste in the session then reads
+from the probe. Paste from a real Explorer window to check the last:
+a paste run from an elevated process (an elevated PowerShell's
+`Shell.Application`) never asks for the files' contents, and an elevated
+process can't reach Explorer's windows to paste through them.

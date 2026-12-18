@@ -21,6 +21,9 @@
 #include "session/audio/audio_pipeline.hpp"
 #include "session/audio/microphone.hpp"
 #include "session/clipboard/win_clipboard.hpp"
+#include "session/files/files_helper.hpp"
+#include "session/files/session_files.hpp"
+#include "session/files/user_token.hpp"
 #include "session/input/input_injector.hpp"
 #include "session/service_channel.hpp"
 #include "session/session_cert.hpp"
@@ -78,6 +81,19 @@ bool client_scale_enabled() {
 	DWORD v = 1;
 	DWORD size = sizeof v;
 	if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ghost\\wrds", L"ClientScale", RRF_RT_REG_DWORD, nullptr, &v,
+			&size) != ERROR_SUCCESS) {
+		return true;
+	}
+	return v != 0;
+}
+
+// FileTransfer DWORD under ghost-wrds's key: whether viewers may send files
+// to the session and take the files copied in it (gdp-spec.md §7.12). 1,
+// the default, or 0.
+bool file_transfer_enabled() {
+	DWORD v = 1;
+	DWORD size = sizeof v;
+	if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ghost\\wrds", L"FileTransfer", RRF_RT_REG_DWORD, nullptr, &v,
 			&size) != ERROR_SUCCESS) {
 		return true;
 	}
@@ -222,6 +238,16 @@ bool parse_int(const char *s, int lo, int hi, int *out) {
 } // namespace
 
 int main(int argc, char **argv) {
+	// The clipboard helper (session/files/files_helper.hpp), which
+	// shade-session starts as the session's user: `-F IN OUT [-v]`, the
+	// pipe handles it inherited.
+	if (argc >= 4 && strcmp(argv[1], "-F") == 0) {
+		shade::log_init(argc >= 5 && strcmp(argv[4], "-v") == 0 ? shade::LogLevel::Debug : shade::LogLevel::Info);
+		HANDLE in = (HANDLE)(uintptr_t)_strtoui64(argv[2], nullptr, 10);
+		HANDLE out = (HANDLE)(uintptr_t)_strtoui64(argv[3], nullptr, 10);
+		return shade::run_files_helper(in, out);
+	}
+
 	int port = 0;
 	int mbps = 20;
 	int fps = 60;
@@ -400,6 +426,22 @@ int main(int argc, char **argv) {
 		SHADE_LOG_INFO("no clipboard sync: %s", error.c_str());
 	}
 
+	// Files both ways (gdp-spec.md §7.12), done as the session's user
+	// (files/user_token.hpp): what the viewer sends goes to their Downloads,
+	// what they copy in Explorer goes to the viewer, and with the clipboard,
+	// the viewer's own copies can be pasted here.
+	shade::SessionUser session_user;
+	std::unique_ptr<shade::SessionFiles> files;
+	shade::SessionServer *server_ptr = nullptr;
+	if (file_transfer_enabled()) {
+		sc.capabilities.push_back(gdp::kCapabilityFile);
+		if (have_clipboard) {
+			sc.capabilities.push_back(gdp::kCapabilityFileClipboard);
+		}
+	} else {
+		SHADE_LOG_INFO("no file transfer: FileTransfer is 0");
+	}
+
 	auto report_viewer = [&](bool attached) {
 		if (service) {
 			shade::control::SessionToService msg;
@@ -416,9 +458,14 @@ int main(int argc, char **argv) {
 		video.network_profile = terms.network_profile;
 		pipeline.set_active(true, video);
 		audio.set_encoding(true);
+		if (terms.file) {
+			files = std::make_unique<shade::SessionFiles>(server_ptr, &session_user, terms,
+				have_clipboard ? clipboard.current_files() : std::vector<std::string>());
+		}
 		report_viewer(true);
 	};
 	hooks.viewer_detached = [&] {
+		files.reset();
 		pipeline.set_active(false);
 		audio.set_encoding(false);
 		injector.release_all();
@@ -463,6 +510,16 @@ int main(int argc, char **argv) {
 	hooks.output_scale = [&] { return monitor_scale(pipeline.output_rect()); };
 	hooks.clipboard_received = [&](const std::string &text) { clipboard.set_text(text); };
 	hooks.clipboard_text = [&] { return clipboard.current(); };
+	hooks.stream_opened = [&](std::unique_ptr<gdp::Stream> stream) {
+		if (files) {
+			files->add_stream(std::move(stream));
+		}
+	};
+	hooks.file_list_received = [&](const gdp::session::FileList &list) {
+		if (files) {
+			files->client_list(list);
+		}
+	};
 	hooks.microphone_reset = [&] { microphone.reset(); };
 	hooks.microphone_packet = [&](uint16_t seq, const uint8_t *data, size_t len) {
 		microphone.on_packet(seq, data, len);
@@ -482,6 +539,7 @@ int main(int argc, char **argv) {
 	};
 
 	shade::SessionServer server(sc, hooks);
+	server_ptr = &server;
 	if (managed) {
 		// The first free port of the range: another session may hold the rest.
 		port = 0;
@@ -548,6 +606,13 @@ int main(int argc, char **argv) {
 		if (have_clipboard && clipboard.take_change(&copied)) {
 			server.send_clipboard(copied);
 		}
+		std::vector<std::string> copied_files;
+		if (have_clipboard && clipboard.take_files_change(&copied_files) && files) {
+			files->copied_files_changed(copied_files);
+		}
+		if (files) {
+			files->poll();
+		}
 		shade::AudioPipeline::Packet packet;
 		while (audio.pop(&packet)) {
 			server.send_audio(packet.data, packet.capture_us);
@@ -584,6 +649,8 @@ int main(int argc, char **argv) {
 	server.close_viewer(g_end_code);
 	server.poll();
 	SetEvent(g_viewer_closed);
+	// Partial files deleted, the viewer's copy off the clipboard.
+	files.reset();
 	pipeline.stop();
 	injector.release_all();
 	cert.remove_files();

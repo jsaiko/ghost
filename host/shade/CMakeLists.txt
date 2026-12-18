@@ -37,6 +37,14 @@ add_custom_command(
   DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/proto/shade_control.proto"
   COMMENT "Generating shade_control.pb.{h,cc}"
 )
+# shade-session <-> its clipboard helper (proto/shade_files.proto).
+add_custom_command(
+  OUTPUT "${SHADE_PROTO_GEN_DIR}/shade_files.pb.cc" "${SHADE_PROTO_GEN_DIR}/shade_files.pb.h"
+  COMMAND "${Protobuf_PROTOC_EXECUTABLE}" "--cpp_out=${SHADE_PROTO_GEN_DIR}"
+    "--proto_path=${CMAKE_CURRENT_SOURCE_DIR}/proto" "${CMAKE_CURRENT_SOURCE_DIR}/proto/shade_files.proto"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/proto/shade_files.proto"
+  COMMENT "Generating shade_files.pb.{h,cc}"
+)
 
 # The token verifier on its own, so the test links it without the rest.
 add_library(shade_token STATIC session/token.cpp)
@@ -58,6 +66,7 @@ add_executable(shade-session
   session/session_cert.cpp
   session/video_pipeline.cpp
   "${SHADE_PROTO_GEN_DIR}/shade_control.pb.cc"
+  "${SHADE_PROTO_GEN_DIR}/shade_files.pb.cc"
   session/audio/audio_pipeline.cpp
   session/audio/microphone.cpp
   session/capture/cursor_convert.cpp
@@ -66,6 +75,15 @@ add_executable(shade-session
   session/capture/gdi_capture.cpp
   session/encode/color_convert.cpp
   session/encode/x264_encoder.cpp
+  session/files/client_files.cpp
+  session/files/client_file_reads.cpp
+  session/files/client_file_tree.cpp
+  session/files/file_receiver.cpp
+  session/files/file_sender.cpp
+  session/files/files_helper.cpp
+  session/files/helper_pipe.cpp
+  session/files/session_files.cpp
+  session/files/user_token.cpp
   session/input/input_injector.cpp
 )
 target_include_directories(shade-session PRIVATE "${X264_INCLUDE_DIR}" "${SHADE_PROTO_GEN_DIR}")
@@ -77,7 +95,7 @@ target_link_libraries(shade-session PRIVATE
   OpenSSL::Crypto
   "${X264_LIBRARY}"
   Opus::opus
-  d3d11 dxgi shcore winmm wtsapi32
+  d3d11 dxgi shcore winmm wtsapi32 ole32 shell32 userenv
 )
 
 # A headless session client for testing shade-session where spectre can't
@@ -92,6 +110,12 @@ add_test(NAME shade_token_test COMMAND shade_token_test)
 add_executable(shade_refine_test tests/refine_test.cpp)
 target_link_libraries(shade_refine_test PRIVATE shade_refine)
 add_test(NAME shade_refine_test COMMAND shade_refine_test)
+
+# The viewer's copied files as Explorer's file descriptors want them
+# (session/files/client_file_tree.*), on their own.
+add_executable(shade_client_file_tree_test tests/client_file_tree_test.cpp session/files/client_file_tree.cpp)
+target_link_libraries(shade_client_file_tree_test PRIVATE shade_common gdp)
+add_test(NAME shade_client_file_tree_test COMMAND shade_client_file_tree_test)
 
 # ghost-wrds.dll, the RDS protocol provider (wrds/dllmain.cpp). It loads
 # into TermService's svchost, so it takes nothing from shade_common or
