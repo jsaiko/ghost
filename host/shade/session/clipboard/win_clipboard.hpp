@@ -14,6 +14,11 @@
 // not the user, so as SYSTEM in the user's Windows session this reaches
 // theirs.
 //
+// A copy made through OLE by another account -- Explorer's, seen from
+// SYSTEM under the service -- shows nothing but the "DataObject" format:
+// its files and text are the user's to read. Such a copy is read for this
+// by the clipboard helper, as the user (needs_user_read, user_read).
+//
 // The wire's text is UTF-8 with LF line ends; the clipboard's
 // CF_UNICODETEXT is UTF-16 with CRLF, which is what Windows programs
 // paste properly.
@@ -27,6 +32,15 @@
 #include <vector>
 
 namespace shade {
+
+// What the clipboard held, read as the session's user by the clipboard
+// helper.
+struct UserClipboard {
+	uint32_t sequence = 0; // GetClipboardSequenceNumber() as it was read
+	bool ours = false;     // the helper's own offer
+	std::vector<std::string> paths;
+	std::string text; // UTF-8, the clipboard's line ends
+};
 
 class WinClipboard {
 public:
@@ -46,6 +60,14 @@ public:
 	// The same for the paths of the files it holds (UTF-8, absolute; none
 	// when it holds no files).
 	bool take_files_change(std::vector<std::string> *paths);
+
+	// A copy only the session's user can read has been made since the last
+	// call; and whether the clipboard holds one now. Any thread.
+	bool take_user_read();
+	bool needs_user_read();
+	// What the helper read: taken as this copy's text and files if the
+	// clipboard hasn't changed since. Any thread.
+	void user_read(const UserClipboard &read);
 	std::vector<std::string> current_files();
 
 	// Puts `text` (wire form) on the clipboard, on the clipboard thread.
@@ -72,6 +94,10 @@ private:
 	// The clipboard's sequence number at the last read, for the poll that
 	// catches a change whose WM_CLIPBOARDUPDATE never came.
 	DWORD read_sequence_ = 0;
+	// Guarded by mutex_: the clipboard holds a copy only the user can read
+	// (as of read_sequence_), and whether that's been reported.
+	bool opaque_ = false;
+	bool user_read_wanted_ = false;
 	std::string pending_; // for write(), from set_text()
 };
 

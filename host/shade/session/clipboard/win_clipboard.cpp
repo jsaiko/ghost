@@ -204,7 +204,10 @@ void WinClipboard::read() {
 		}
 		return;
 	}
-	read_sequence_ = sequence;
+	{
+		std::lock_guard<std::mutex> lock(mutex_);
+		read_sequence_ = sequence;
+	}
 	read_retries_ = 0;
 	std::vector<std::string> files;
 	if (HDROP drop = static_cast<HDROP>(GetClipboardData(CF_HDROP))) {
@@ -231,16 +234,28 @@ void WinClipboard::read() {
 			GlobalUnlock(data);
 		}
 	}
+	// A copy whose content only its owner's account sees: OLE's marker and
+	// nothing readable.
+	static const UINT data_object = RegisterClipboardFormatW(L"DataObject");
+	bool opaque = files.empty() && wide.empty() && !too_big && IsClipboardFormatAvailable(data_object);
 	if (files.empty() && wide.empty() && !too_big) {
-		SHADE_LOG_INFO("clipboard: a copy with no text or files (%s)", format_names().c_str());
+		SHADE_LOG_DEBUG("clipboard: a copy with no text or files we can read (%s)", format_names().c_str());
 	}
 	CloseClipboard();
+	if (opaque) {
+		SHADE_LOG_INFO("clipboard: a copy only the session's user can read; asking the clipboard helper");
+		std::lock_guard<std::mutex> lock(mutex_);
+		opaque_ = true;
+		user_read_wanted_ = true;
+		return;
+	}
 	std::string text = to_lf(to_utf8(wide));
 	if (too_big || text.size() > gdp::kMaxClipboardBytes) {
 		SHADE_LOG_DEBUG("clipboard: too much text to send");
 		text.clear();
 	}
 	std::lock_guard<std::mutex> lock(mutex_);
+	opaque_ = false;
 	// One copy can tell the listener more than once.
 	if (text != text_) {
 		text_ = std::move(text);
@@ -301,6 +316,40 @@ bool WinClipboard::take_files_change(std::vector<std::string> *paths) {
 	files_changed_ = false;
 	*paths = files_;
 	return true;
+}
+
+bool WinClipboard::take_user_read() {
+	std::lock_guard<std::mutex> lock(mutex_);
+	bool wanted = user_read_wanted_;
+	user_read_wanted_ = false;
+	return wanted;
+}
+
+bool WinClipboard::needs_user_read() {
+	std::lock_guard<std::mutex> lock(mutex_);
+	return opaque_;
+}
+
+void WinClipboard::user_read(const UserClipboard &read) {
+	std::lock_guard<std::mutex> lock(mutex_);
+	if (!opaque_ || read.sequence != read_sequence_ || read.ours) {
+		return; // changed since, or nothing the user copied
+	}
+	opaque_ = false;
+	std::string text = to_lf(read.text);
+	if (text.size() > gdp::kMaxClipboardBytes) {
+		text.clear();
+	}
+	if (text != text_) {
+		text_ = std::move(text);
+		changed_ = true;
+	}
+	if (read.paths != files_) {
+		SHADE_LOG_INFO("clipboard: %zu file(s) and folder(s) copied in the session (read as its user)",
+			read.paths.size());
+		files_ = read.paths;
+		files_changed_ = true;
+	}
 }
 
 std::vector<std::string> WinClipboard::current_files() {

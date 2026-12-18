@@ -14,6 +14,10 @@
 // The helper runs as the user, so shade-session treats everything it sends
 // as the user's own say: it can ask only for the files of lists the viewer
 // sent, which are the user's anyway.
+//
+// It also reads the clipboard for shade-session when asked: a copy made
+// through OLE (Explorer's) shows SYSTEM nothing but the "DataObject"
+// format, and only the user who made it sees its files and text.
 syntax = "proto3";
 
 package shade.files;
@@ -25,8 +29,12 @@ message ToHelper {
     Withdraw withdraw = 2;
     ReadReply read = 3;
     ListingReply listing = 4;
+    ReadClipboard read_clipboard = 5;
   }
 }
+
+// Read what the clipboard holds now and answer with ClipboardContents.
+message ReadClipboard {}
 
 // Put this list on the clipboard, in place of what is there.
 message Offer {
@@ -56,7 +64,19 @@ message FromHelper {
     Read read = 2;
     Close close = 3;
     Listing listing = 4;
+    ClipboardContents clipboard = 5;
   }
+}
+
+// The answer to a ReadClipboard, sent whenever it is ready.
+message ClipboardContents {
+  // GetClipboardSequenceNumber() as it was read: shade-session drops an
+  // answer about a clipboard that has changed since.
+  uint32 sequence = 1;
+  bool ok = 2;                 // false: the clipboard couldn't be opened
+  repeated string paths = 3;   // CF_HDROP, UTF-8
+  string text = 4;             // CF_UNICODETEXT, UTF-8, as the clipboard has it
+  bool ours = 5;               // the helper's own offer: nothing the user copied
 }
 
 // Starts reading entry `index` of list `list_id` from `offset`, as

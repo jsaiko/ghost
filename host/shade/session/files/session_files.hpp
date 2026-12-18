@@ -40,6 +40,10 @@ public:
 	void copied_files_changed(const std::vector<std::string> &paths);
 	// The viewer's copied files (file-clipboard).
 	void client_list(const gdp::session::FileList &list);
+	// Has the clipboard helper read the clipboard as the user, for a copy
+	// SYSTEM can't read; and its answer, once ready.
+	void read_clipboard_as_user();
+	bool take_user_clipboard(UserClipboard *out);
 
 	// Every pass of the session's loop.
 	void poll();

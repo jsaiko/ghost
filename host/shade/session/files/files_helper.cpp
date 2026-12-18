@@ -5,6 +5,7 @@
 
 #include "common/log.hpp"
 #include "common/win_util.hpp"
+#include "gdp/clipboard.hpp"
 #include "gdp/file_transfer.hpp"
 #include "session.pb.h"
 #include "session/files/client_file_tree.hpp"
@@ -13,6 +14,7 @@
 #include "shade_files.pb.h"
 
 #include <ole2.h>
+#include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 
@@ -43,6 +45,57 @@ constexpr ULONG kMaxRead = 1u << 20;
 // OleSetClipboard while another program has the clipboard open
 // (CLIPBRD_E_CANT_OPEN): tries.
 constexpr int kClipboardTries = 10;
+
+// What the clipboard holds, read as the user, for shade-session
+// (ReadClipboard). On the pipe's reader thread: GetClipboardData may wait
+// for the program that copied to render the data.
+files::FromHelper read_clipboard() {
+	files::FromHelper out;
+	files::ClipboardContents *c = out.mutable_clipboard();
+	c->set_sequence(GetClipboardSequenceNumber());
+	static const UINT ours = RegisterClipboardFormatW(kClientFilesFormat);
+	if (IsClipboardFormatAvailable(ours)) {
+		c->set_ok(true);
+		c->set_ours(true);
+		return out;
+	}
+	bool open = false;
+	// Up to a second: the copy it is asked about is often still being made
+	// (the program that copied holds the clipboard open meanwhile), and
+	// shade-session has no other way to read it.
+	for (int i = 0; i < 50 && !open; ++i) {
+		if (i > 0) {
+			Sleep(20);
+		}
+		open = OpenClipboard(nullptr) != FALSE;
+	}
+	if (!open) {
+		return out;
+	}
+	c->set_ok(true);
+	if (HDROP drop = static_cast<HDROP>(GetClipboardData(CF_HDROP))) {
+		UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+		for (UINT i = 0; i < count; i++) {
+			UINT len = DragQueryFileW(drop, i, nullptr, 0);
+			std::wstring path(len + 1, L'\0');
+			path.resize(DragQueryFileW(drop, i, path.data(), len + 1));
+			if (!path.empty()) {
+				c->add_paths(to_utf8(path));
+			}
+		}
+	}
+	if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
+		if (const auto *p = static_cast<const wchar_t *>(GlobalLock(data))) {
+			std::string text = to_utf8(std::wstring(p, wcsnlen(p, GlobalSize(data) / sizeof(wchar_t))));
+			if (text.size() <= gdp::kMaxClipboardBytes) { // more is never sent anyway
+				c->set_text(std::move(text));
+			}
+			GlobalUnlock(data);
+		}
+	}
+	CloseClipboard();
+	return out;
+}
 
 constexpr UINT kOfferMessage = WM_APP + 1;
 constexpr UINT kWithdrawMessage = WM_APP + 2;
@@ -813,6 +866,7 @@ int run_files_helper(HANDLE in, HANDLE out) {
 			}
 			case files::ToHelper::kRead:
 			case files::ToHelper::kListing: session.answered(std::move(msg)); break;
+			case files::ToHelper::kReadClipboard: pipe.send(read_clipboard()); break;
 			default: break;
 			}
 			msg.Clear();

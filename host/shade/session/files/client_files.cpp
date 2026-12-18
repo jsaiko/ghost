@@ -5,6 +5,7 @@
 
 #include "common/log.hpp"
 #include "common/win_util.hpp"
+#include "gdp/clipboard.hpp"
 #include "gdp/file_transfer.hpp"
 #include "shade_files.pb.h"
 
@@ -26,8 +27,10 @@ constexpr uint32_t kMaxRead = 1u << 20;
 // Reads the helper may have open at once. Explorer reads one file at a
 // time; more than this is a helper that forgets to close them.
 constexpr size_t kMaxOpen = 64;
-// The largest frame taken from the helper: its requests are a few bytes.
-constexpr uint32_t kMaxHelperFrame = 4096;
+// The largest frame taken from the helper: its requests are a few bytes,
+// and the clipboard it reads (ClipboardContents) at most a clipboard's
+// text and a list of paths.
+constexpr uint32_t kMaxHelperFrame = (uint32_t)gdp::kMaxClipboardBytes + (1u << 20);
 // How long the helper gets to take its offer off the clipboard and exit.
 constexpr DWORD kHelperExitMs = 2000;
 
@@ -94,6 +97,27 @@ void ClientFiles::add_list(const gdp::session::FileList &list) {
 void ClientFiles::answer(std::unique_ptr<gdp::Stream> stream, const gdp::session::FileAnswer &answer,
 	std::vector<uint8_t> first) {
 	reads_->answer(answer.fetch_id(), std::move(stream), std::move(first));
+}
+
+void ClientFiles::read_clipboard() {
+	if (!start_helper()) {
+		return;
+	}
+	files::ToHelper msg;
+	msg.mutable_read_clipboard();
+	if (!pipe_->send(msg)) {
+		SHADE_LOG_ERROR("files: the clipboard helper is gone; the session's copy can't be read");
+	}
+}
+
+bool ClientFiles::take_clipboard(UserClipboard *out) {
+	std::lock_guard<std::mutex> lock(clipboard_->mutex);
+	if (!clipboard_->read) {
+		return false;
+	}
+	*out = std::move(*clipboard_->read);
+	clipboard_->read.reset();
+	return true;
 }
 
 void ClientFiles::poll() {
@@ -203,7 +227,7 @@ bool ClientFiles::start_helper() {
 	process_ = pi.hProcess;
 	pipe_ = std::make_shared<HelperPipe>(from_read, to_write, kMaxHelperFrame);
 	alive_ = std::make_shared<std::atomic<bool>>(true);
-	server_ = std::thread(serve, pipe_, reads_, alive_);
+	server_ = std::thread(serve, pipe_, reads_, alive_, clipboard_);
 	SHADE_LOG_INFO("files: started the clipboard helper (pid %lu)", pi.dwProcessId);
 	return true;
 }
@@ -236,7 +260,7 @@ void ClientFiles::stop_helper() {
 }
 
 void ClientFiles::serve(std::shared_ptr<HelperPipe> pipe, std::shared_ptr<ClientFileReads> reads,
-	std::shared_ptr<std::atomic<bool>> alive) {
+	std::shared_ptr<std::atomic<bool>> alive, std::shared_ptr<ClipboardSlot> clipboard) {
 	std::map<uint64_t, std::unique_ptr<ClientFileReads::Read>> open;
 	std::vector<uint8_t> buf;
 	files::FromHelper msg;
@@ -284,6 +308,21 @@ void ClientFiles::serve(std::shared_ptr<HelperPipe> pipe, std::shared_ptr<Client
 				}
 			}
 			pipe->send(reply);
+			break;
+		}
+		case files::FromHelper::kClipboard: {
+			const files::ClipboardContents &c = msg.clipboard();
+			if (!c.ok()) {
+				SHADE_LOG_INFO("files: the clipboard helper couldn't open the clipboard to read a copy");
+				break;
+			}
+			UserClipboard read;
+			read.sequence = c.sequence();
+			read.ours = c.ours();
+			read.paths.assign(c.paths().begin(), c.paths().end());
+			read.text = c.text();
+			std::lock_guard<std::mutex> lock(clipboard->mutex);
+			clipboard->read = std::move(read);
 			break;
 		}
 		default: break; // a newer helper's: nothing to answer

@@ -31,9 +31,13 @@ SessionFiles::SessionFiles(SessionServer *server, SessionUser *user, const Sessi
 			};
 		}
 	}
-	if (tree_) {
+	// The helper: the viewer's copies pasted here (file-clipboard), and the
+	// session's copies read as the user (clipboard).
+	if (tree_ || terms.clipboard) {
 		client_files_ = std::make_unique<ClientFiles>(user_token,
 			[server](const gdp::session::FileFetch &fetch) { server->send_file_fetch(fetch); });
+	}
+	if (tree_) {
 		receiver_->on_answer = [this](std::unique_ptr<gdp::Stream> stream, const gdp::session::FileAnswer &answer,
 								   std::vector<uint8_t> first) {
 			client_files_->answer(std::move(stream), answer, std::move(first));
@@ -74,6 +78,16 @@ void SessionFiles::client_list(const gdp::session::FileList &list) {
 	if (client_files_) {
 		client_files_->add_list(list);
 	}
+}
+
+void SessionFiles::read_clipboard_as_user() {
+	if (client_files_) {
+		client_files_->read_clipboard();
+	}
+}
+
+bool SessionFiles::take_user_clipboard(UserClipboard *out) {
+	return client_files_ && client_files_->take_clipboard(out);
 }
 
 void SessionFiles::poll() {

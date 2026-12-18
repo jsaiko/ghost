@@ -15,13 +15,15 @@
 // (proto/shade_files.proto), to a thread that serves it through
 // ClientFileReads, which asks the viewer with FileFetch.
 //
-// The helper starts with the first list, once someone is signed in to the
-// session, and is started again if it dies; it ends with this object, or
-// with this process (a job object). Session thread only, but for the
-// thread that serves the helper.
+// The helper also reads the clipboard as the user for shade-session, for a
+// copy SYSTEM can't read (win_clipboard.hpp). It starts with the first list
+// or such copy, once someone is signed in to the session, and is started
+// again if it dies; it ends with this object, or with this process (a job
+// object). Session thread only, but for the thread that serves the helper.
 #pragma once
 
 #include "session.pb.h"
+#include "session/clipboard/win_clipboard.hpp" // UserClipboard
 #include "session/files/client_file_reads.hpp"
 #include "session/files/helper_pipe.hpp"
 #include "session/files/user_token.hpp"
@@ -31,6 +33,8 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -55,19 +59,32 @@ public:
 	void answer(std::unique_ptr<gdp::Stream> stream, const gdp::session::FileAnswer &answer,
 		std::vector<uint8_t> first);
 
+	// Asks the helper, started if need be, to read the clipboard as the
+	// user (a copy SYSTEM can't read: win_clipboard.hpp).
+	void read_clipboard();
+	// Its answer, once: false until there is one.
+	bool take_clipboard(UserClipboard *out);
+
 	// Every pass of the session's loop.
 	void poll();
 
 private:
+	// The helper's ClipboardContents, from the thread that serves it.
+	struct ClipboardSlot {
+		std::mutex mutex;
+		std::optional<UserClipboard> read;
+	};
+
 	bool start_helper();
 	void stop_helper();
 	static void serve(std::shared_ptr<HelperPipe> pipe, std::shared_ptr<ClientFileReads> reads,
-		std::shared_ptr<std::atomic<bool>> alive);
+		std::shared_ptr<std::atomic<bool>> alive, std::shared_ptr<ClipboardSlot> clipboard);
 
 	std::function<TokenRef()> user_;
 	std::shared_ptr<ClientFileReads> reads_;
 	std::shared_ptr<HelperPipe> pipe_;
 	std::shared_ptr<std::atomic<bool>> alive_;
+	std::shared_ptr<ClipboardSlot> clipboard_ = std::make_shared<ClipboardSlot>();
 	HANDLE process_ = nullptr;
 	HANDLE job_ = nullptr;
 	std::thread server_;

@@ -516,6 +516,10 @@ int main(int argc, char **argv) {
 		if (terms.file) {
 			files = std::make_unique<shade::SessionFiles>(server_ptr, &session_user, terms,
 				have_clipboard ? clipboard.current_files() : std::vector<std::string>());
+			// A copy made before the viewer came that only the user can read.
+			if (have_clipboard && clipboard.needs_user_read()) {
+				files->read_clipboard_as_user();
+			}
 		}
 		report_viewer(true);
 	};
@@ -671,6 +675,15 @@ int main(int argc, char **argv) {
 		if (uint64_t now = gdp::monotonic_us(); now >= next_idle_check_us) {
 			next_idle_check_us = now + kIdleCheckUs;
 			server.set_idle_inhibited(display_required());
+		}
+		// A copy SYSTEM can't read (Explorer's): the clipboard helper reads
+		// it as the user, and its answer counts as this read.
+		if (have_clipboard && clipboard.take_user_read() && files) {
+			files->read_clipboard_as_user();
+		}
+		shade::UserClipboard user_copy;
+		while (files && files->take_user_clipboard(&user_copy)) {
+			clipboard.user_read(user_copy);
 		}
 		std::string copied;
 		if (have_clipboard && clipboard.take_change(&copied)) {
