@@ -21,7 +21,8 @@
 #include "session.pb.h"
 #include "session/audio/audio_pipeline.hpp"
 #include "session/audio/microphone.hpp"
-#include "session/clipboard/win_clipboard.hpp"
+#include "session/clipboard/user_clipboard.hpp"
+#include "session/files/clipboard_helper.hpp"
 #include "session/files/files_helper.hpp"
 #include "session/files/session_files.hpp"
 #include "session/files/user_token.hpp"
@@ -471,28 +472,25 @@ int main(int argc, char **argv) {
 		SHADE_LOG_INFO("no fec: Fec is 0");
 	}
 
-	// Text copied either side (gdp-spec.md §7.9), offered only if this can
-	// watch the session's clipboard.
-	shade::WinClipboard clipboard;
-	bool have_clipboard = clipboard.start(&error);
-	if (have_clipboard) {
-		sc.capabilities.push_back(gdp::kCapabilityClipboard);
-	} else {
-		SHADE_LOG_INFO("no clipboard sync: %s", error.c_str());
-	}
+	// Text copied either side (gdp-spec.md §7.9), read and written by the
+	// clipboard helper as the session's user (files/clipboard_helper.hpp),
+	// from the first viewer with "clipboard" on, once someone is signed in.
+	// Until then there is nothing that is the user's to copy.
+	shade::SessionUser session_user;
+	shade::UserClipboard clipboard;
+	shade::ClipboardHelper clipboard_helper([&session_user] { return session_user.token(); },
+		[&clipboard](const shade::files::ClipboardChanged &now) { clipboard.changed(now); });
+	sc.capabilities.push_back(gdp::kCapabilityClipboard);
 
 	// Files both ways (gdp-spec.md §7.12), done as the session's user
 	// (files/user_token.hpp): what the viewer sends goes to their Downloads,
 	// what they copy in Explorer goes to the viewer, and with the clipboard,
 	// the viewer's own copies can be pasted here.
-	shade::SessionUser session_user;
 	std::unique_ptr<shade::SessionFiles> files;
 	shade::SessionServer *server_ptr = nullptr;
 	if (file_transfer_enabled()) {
 		sc.capabilities.push_back(gdp::kCapabilityFile);
-		if (have_clipboard) {
-			sc.capabilities.push_back(gdp::kCapabilityFileClipboard);
-		}
+		sc.capabilities.push_back(gdp::kCapabilityFileClipboard);
 	} else {
 		SHADE_LOG_INFO("no file transfer: FileTransfer is 0");
 	}
@@ -513,13 +511,12 @@ int main(int argc, char **argv) {
 		video.network_profile = terms.network_profile;
 		pipeline.set_active(true, video);
 		audio.set_encoding(true);
+		if (terms.clipboard) {
+			clipboard_helper.want();
+		}
 		if (terms.file) {
-			files = std::make_unique<shade::SessionFiles>(server_ptr, &session_user, terms,
-				have_clipboard ? clipboard.current_files() : std::vector<std::string>());
-			// A copy made before the viewer came that only the user can read.
-			if (have_clipboard && clipboard.needs_user_read()) {
-				files->read_clipboard_as_user();
-			}
+			files = std::make_unique<shade::SessionFiles>(server_ptr, &session_user, &clipboard_helper, terms,
+				clipboard.current_files());
 		}
 		report_viewer(true);
 	};
@@ -567,7 +564,7 @@ int main(int argc, char **argv) {
 	hooks.output_size = [&](int *w, int *h) { pipeline.output_size(w, h); };
 	hooks.frame_rate_changed = [&](uint32_t hz) { pipeline.set_fps((int)hz); };
 	hooks.output_scale = [&] { return monitor_scale(pipeline.output_rect()); };
-	hooks.clipboard_received = [&](const std::string &text) { clipboard.set_text(text); };
+	hooks.clipboard_received = [&](const std::string &text) { clipboard_helper.set_text(text); };
 	hooks.clipboard_text = [&] { return clipboard.current(); };
 	hooks.stream_opened = [&](std::unique_ptr<gdp::Stream> stream) {
 		if (files) {
@@ -676,21 +673,15 @@ int main(int argc, char **argv) {
 			next_idle_check_us = now + kIdleCheckUs;
 			server.set_idle_inhibited(display_required());
 		}
-		// A copy SYSTEM can't read (Explorer's): the clipboard helper reads
-		// it as the user, and its answer counts as this read.
-		if (have_clipboard && clipboard.take_user_read() && files) {
-			files->read_clipboard_as_user();
-		}
-		shade::UserClipboard user_copy;
-		while (files && files->take_user_clipboard(&user_copy)) {
-			clipboard.user_read(user_copy);
-		}
+		// The clipboard helper started, or started again if it died: it
+		// tells what the clipboard holds as it starts.
+		clipboard_helper.poll();
 		std::string copied;
-		if (have_clipboard && clipboard.take_change(&copied)) {
+		if (clipboard.take_change(&copied)) {
 			server.send_clipboard(copied);
 		}
 		std::vector<std::string> copied_files;
-		if (have_clipboard && clipboard.take_files_change(&copied_files) && files) {
+		if (clipboard.take_files_change(&copied_files) && files) {
 			files->copied_files_changed(copied_files);
 		}
 		if (files) {

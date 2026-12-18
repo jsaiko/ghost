@@ -34,7 +34,9 @@
 // a drop on spectre's window does; -G DIR fetches the files the session's
 // clipboard holds into DIR; -C FILE copies FILE on the viewer's side
 // (file-clipboard), so that a paste in the session reads it from the probe.
+// -T TEXT copies TEXT on the viewer's side (clipboard, §7.9).
 
+#include "gdp/clipboard.hpp"
 #include "gdp/clock.hpp"
 #include "gdp/datagram.hpp"
 #include "gdp/fec.hpp"
@@ -68,7 +70,7 @@ void usage() {
 		"usage: shade-probe -h HOST -p PORT -P SHA256 -t TOKEN [-s SECONDS] [-o FILE] [-m] [-r WxH[@S]] [-R WxH[@S]]\n"
 		"       shade-probe -h HOST -L LOBBY_PORT -K LOBBY_SHA256 -u USER [-s SECONDS] [-o FILE] [-m] [-r WxH[@S]] [-R WxH[@S]]\n"
 		"         (password in SHADE_PROBE_PASSWORD)\n"
-		"       file transfer: [-f FILE] [-G DIR] [-C FILE]\n"
+		"       file transfer: [-f FILE] [-G DIR] [-C FILE]; clipboard: [-T TEXT]\n"
 		"       rate control: [-e] [-d PERCENT] [-N lan|internet|mobile]\n"
 		"       frame rate: [-H HZ] (in the hello) [-Y HZ] (halfway through)\n");
 }
@@ -130,12 +132,13 @@ bool lobby_login(const std::string &host, uint16_t port, const std::string &pin,
 	return ok;
 }
 
-// What -f, -G and -C ask for.
+// What -f, -G, -C and -T ask for.
 struct FileOptions {
 	std::string send;      // -f
 	std::string fetch_dir; // -G
 	std::string copy;      // -C
-	bool any() const { return !send.empty() || !fetch_dir.empty() || !copy.empty(); }
+	std::string text;      // -T: text copied on the viewer's side (clipboard)
+	bool any() const { return !send.empty() || !fetch_dir.empty() || !copy.empty() || !text.empty(); }
 };
 
 // UTF-8 to a path and back.
@@ -475,7 +478,16 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 						printf("\n");
 						printf("network profile %s, bitrate ceiling %.1f Mbit/s\n",
 							gs::NetworkProfile_Name(a.network_profile()).c_str(), a.bitrate_ceiling_bps() / 1e6);
-						if (file_options.any()) {
+						if (!file_options.text.empty()) {
+							gs::ControlEnvelope copy;
+							copy.mutable_clipboard()->set_mime_type(gdp::kClipboardMimeText);
+							copy.mutable_clipboard()->set_data(file_options.text);
+							control->send_message(copy);
+							printf("clipboard: copied %zu bytes of text on the viewer's side\n",
+								file_options.text.size());
+						}
+						if (!file_options.send.empty() || !file_options.fetch_dir.empty() ||
+							!file_options.copy.empty()) {
 							bool file = false;
 							for (const auto &c : a.capabilities()) {
 								file = file || c == gdp::kCapabilityFile;
@@ -795,6 +807,8 @@ int main(int argc, char **argv) {
 			file_options.fetch_dir = v, ++i;
 		} else if (a == "-C" && v) {
 			file_options.copy = v, ++i;
+		} else if (a == "-T" && v) {
+			file_options.text = v, ++i;
 		} else if (a == "-m") {
 			move_pointer = true;
 		} else if (a == "-e") {

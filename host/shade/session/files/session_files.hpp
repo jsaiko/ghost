@@ -28,9 +28,10 @@ namespace shade {
 class SessionFiles {
 public:
 	// `copied`: the files the clipboard holds as the viewer is accepted,
-	// listed for it at once (§7.12).
-	SessionFiles(SessionServer *server, SessionUser *user, const SessionServer::ViewerTerms &terms,
-		const std::vector<std::string> &copied);
+	// listed for it at once (§7.12). `helper`, which puts the viewer's copies
+	// on the clipboard, outlives this.
+	SessionFiles(SessionServer *server, SessionUser *user, ClipboardHelper *helper,
+		const SessionServer::ViewerTerms &terms, const std::vector<std::string> &copied);
 	~SessionFiles();
 	SessionFiles(const SessionFiles &) = delete;
 	SessionFiles &operator=(const SessionFiles &) = delete;
@@ -40,10 +41,6 @@ public:
 	void copied_files_changed(const std::vector<std::string> &paths);
 	// The viewer's copied files (file-clipboard).
 	void client_list(const gdp::session::FileList &list);
-	// Has the clipboard helper read the clipboard as the user, for a copy
-	// SYSTEM can't read; and its answer, once ready.
-	void read_clipboard_as_user();
-	bool take_user_clipboard(UserClipboard *out);
 
 	// Every pass of the session's loop.
 	void poll();

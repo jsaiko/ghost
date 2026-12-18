@@ -86,6 +86,15 @@ Limitations section.
   attached before sign-in. Untested with spectre: drag and drop, files
   over 4 GiB, cancelling, a disconnect mid-paste, the lock screen or UAC
   coming up during a paste, Win+V's history.
+- The clipboard helper doing all clipboard work (2026-12-18) is tested
+  only by hand against shade-probe: a copy made before the helper started
+  listed, text both ways (CRLF on the session's side), a session copy, the
+  viewer's copy, then the session's copy again. Untested: a viewer's copy
+  pasted in Explorer since the change, and anything under the service
+  (Explorer copies, text from Notepad and a browser, the viewer's text and
+  files, a copy made while detached listed on reconnect). A helper whose
+  read of shade-session timed out stays unable to read until it is
+  restarted, which no longer happens with each viewer.
 - Rate control and FEC (`host/shade/session/rate/`) are tested only
   against shade-probe over loopback, with loss made in the probe: the
   parity adapting and repair keyframes spaced by profile. Untested: the

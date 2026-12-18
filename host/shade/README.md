@@ -209,9 +209,16 @@ leaves it out of the frames, and the viewer draws it from the shape and
 position shade-session sends, with no second, lagging copy in the picture.
 
 Text copied on either side reaches the other's clipboard (`clipboard`,
-gdp-spec.md §7.9; `session/clipboard/win_clipboard.hpp`): shade-session
-watches the session's clipboard with a format listener and puts the
-viewer's text on it as `CF_UNICODETEXT`.
+gdp-spec.md §7.9; `session/clipboard/user_clipboard.hpp`). shade-session
+never touches the clipboard itself: under the service it runs as SYSTEM,
+and Windows shows SYSTEM a filtered clipboard, where a copy made through
+OLE (Explorer's, Office's) is nothing but "DataObject". All clipboard
+work is done by the clipboard helper (below), which runs as the user and
+sees what their programs do: it watches the clipboard with a format
+listener, sends shade-session each copy's text and files, and puts the
+viewer's text on it as `CF_UNICODETEXT`. Before anyone has signed in
+there is no clipboard sync: nothing on the sign-in screen is the user's
+to copy.
 
 Files go both ways too (`file` and `file-clipboard`, gdp-spec.md §7.12;
 `session/files/`), as with wraith:
@@ -240,8 +247,11 @@ come from SYSTEM either -- Explorer reads them by calling into the
 clipboard's object over COM -- so shade-session starts itself again as
 the user, `shade-session -F`, a clipboard helper that holds the offer and
 reads through shade-session over a pipe (`session/files/files_helper.hpp`,
-`proto/shade_files.proto`). It is started with the first list, tied to
-shade-session by a job object, and ends with the viewer. `FileTransfer` =
+`session/files/clipboard_helper.hpp`, `proto/shade_files.proto`). It is
+started when the first viewer with `clipboard` comes, once someone is
+signed in, and keeps running, so a copy made while no viewer is attached
+is listed for the next; it is started again if it dies, and tied to
+shade-session by a job object. `FileTransfer` =
 0 under `HKLM\SOFTWARE\ghost\wrds` turns file transfer off for sessions
 started afterwards.
 

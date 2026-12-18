@@ -21,10 +21,18 @@
 // and IDataObjectAsyncCapability, so Explorer copies on a thread of its
 // own, with its progress dialog, rather than on its UI's.
 //
+// It is also shade-session's only reader and writer of the clipboard: under
+// the service shade-session runs as SYSTEM, which Windows shows a filtered
+// clipboard (a copy made through OLE, Explorer's or this offer, is nothing
+// but "DataObject" to it). The helper sees what the user's programs do. Its
+// window listens for clipboard changes (WM_CLIPBOARDUPDATE) and sends each
+// copy's files (CF_HDROP) and text (CF_UNICODETEXT) to shade-session,
+// once as it starts too; it puts the viewer's text on the clipboard.
+//
 // Explorer's calls come in over COM to the helper's main thread (an STA),
 // which blocks in a read until the viewer's bytes come. A thread of its own
-// reads the pipe: the offers it hands to the main thread's window, the
-// answers to the main thread's waiting requests. When shade-session closes
+// reads the pipe: the offers and text it hands to the main thread's window,
+// the answers to the main thread's waiting requests. When shade-session closes
 // the pipe, the helper takes its offer off the clipboard (never
 // OleFlushClipboard: that would fetch every file) and exits.
 #pragma once

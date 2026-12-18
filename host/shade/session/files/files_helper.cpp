@@ -46,60 +46,59 @@ constexpr ULONG kMaxRead = 1u << 20;
 // (CLIPBRD_E_CANT_OPEN): tries.
 constexpr int kClipboardTries = 10;
 
-// What the clipboard holds, read as the user, for shade-session
-// (ReadClipboard). On the pipe's reader thread: GetClipboardData may wait
-// for the program that copied to render the data.
-files::FromHelper read_clipboard() {
-	files::FromHelper out;
-	files::ClipboardContents *c = out.mutable_clipboard();
-	c->set_sequence(GetClipboardSequenceNumber());
-	static const UINT ours = RegisterClipboardFormatW(kClientFilesFormat);
-	if (IsClipboardFormatAvailable(ours)) {
-		c->set_ok(true);
-		c->set_ours(true);
-		return out;
-	}
-	bool open = false;
-	// Up to a second: the copy it is asked about is often still being made
-	// (the program that copied holds the clipboard open meanwhile), and
-	// shade-session has no other way to read it.
-	for (int i = 0; i < 50 && !open; ++i) {
-		if (i > 0) {
-			Sleep(20);
-		}
-		open = OpenClipboard(nullptr) != FALSE;
-	}
-	if (!open) {
-		return out;
-	}
-	c->set_ok(true);
-	if (HDROP drop = static_cast<HDROP>(GetClipboardData(CF_HDROP))) {
-		UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
-		for (UINT i = 0; i < count; i++) {
-			UINT len = DragQueryFileW(drop, i, nullptr, 0);
-			std::wstring path(len + 1, L'\0');
-			path.resize(DragQueryFileW(drop, i, path.data(), len + 1));
-			if (!path.empty()) {
-				c->add_paths(to_utf8(path));
-			}
-		}
-	}
-	if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
-		if (const auto *p = static_cast<const wchar_t *>(GlobalLock(data))) {
-			std::string text = to_utf8(std::wstring(p, wcsnlen(p, GlobalSize(data) / sizeof(wchar_t))));
-			if (text.size() <= gdp::kMaxClipboardBytes) { // more is never sent anyway
-				c->set_text(std::move(text));
-			}
-			GlobalUnlock(data);
-		}
-	}
-	CloseClipboard();
-	return out;
-}
+// A change is read this long after the clipboard says so, not at once: the
+// program that copied may not be done with it (OleSetClipboard is often
+// followed by OleFlushClipboard, which can't open a clipboard someone is
+// reading), and one copy often tells the listener more than once.
+constexpr UINT_PTR kReadTimer = 1;
+constexpr UINT kReadDelayMs = 50;
+// A copy whose clipboard can't be opened -- the program that copied holds it
+// open while it renders, as Explorer does a file list -- is read again on
+// the same timer, this many times (about a second), rather than lost. A
+// timer, not a wait: the main thread serves Explorer's pastes.
+constexpr int kReadRetries = 20;
 
 constexpr UINT kOfferMessage = WM_APP + 1;
 constexpr UINT kWithdrawMessage = WM_APP + 2;
 constexpr UINT kQuitMessage = WM_APP + 3;
+constexpr UINT kSetTextMessage = WM_APP + 4;
+
+// Wire text (LF) to the clipboard's (CRLF), and back. A lone CR is left
+// as it is either way.
+std::string to_crlf(const std::string &s) {
+	std::string out;
+	out.reserve(s.size() + s.size() / 16);
+	for (size_t i = 0; i < s.size(); ++i) {
+		if (s[i] == '\n' && (i == 0 || s[i - 1] != '\r')) {
+			out += '\r';
+		}
+		out += s[i];
+	}
+	return out;
+}
+
+std::string to_lf(const std::string &s) {
+	std::string out;
+	out.reserve(s.size());
+	for (size_t i = 0; i < s.size(); ++i) {
+		if (s[i] == '\r' && i + 1 < s.size() && s[i + 1] == '\n') {
+			continue;
+		}
+		out += s[i];
+	}
+	return out;
+}
+
+// The formats a clipboard holds, for a log line. The clipboard is open.
+std::string format_names() {
+	std::string out;
+	for (UINT f = EnumClipboardFormats(0); f != 0; f = EnumClipboardFormats(f)) {
+		wchar_t name[128];
+		int n = GetClipboardFormatNameW(f, name, 128);
+		out += (out.empty() ? "" : ", ") + (n > 0 ? to_utf8(std::wstring(name, (size_t)n)) : std::to_string(f));
+	}
+	return out.empty() ? "none" : out;
+}
 
 struct Formats {
 	CLIPFORMAT descriptor = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW));
@@ -732,12 +731,128 @@ private:
 	BOOL in_operation_ = FALSE;
 };
 
-// The main thread's: its window, and what it last put on the clipboard.
+// The main thread's: its window, what it last put on the clipboard, and
+// what it last told shade-session the clipboard holds.
 struct Helper {
 	Session *session = nullptr;
+	HelperPipe *pipe = nullptr;
+	HWND hwnd = nullptr;
 	std::mutex mutex;
-	std::optional<gdp::session::FileList> next; // the reader thread -> the main thread
+	// The reader thread -> the main thread, under `mutex`.
+	std::optional<gdp::session::FileList> next;
+	std::optional<std::string> pending_text; // SetText's
 	IDataObject *current = nullptr;
+	// Reads of a clipboard that couldn't be opened, being tried again.
+	int read_retries = 0;
+	// The last ClipboardChanged sent; none before the first, and after the
+	// helper's own offer (so the user copying the same again is told).
+	std::optional<files::ClipboardChanged> last;
+
+	// What the clipboard holds, to shade-session (ClipboardChanged) unless
+	// it was the last thing sent.
+	void read_clipboard() {
+		files::FromHelper msg;
+		files::ClipboardChanged *c = msg.mutable_clipboard_changed();
+		if (IsClipboardFormatAvailable(formats().ours)) {
+			SHADE_LOG_DEBUG("clipboard: holds the viewer's own files");
+			read_retries = 0;
+			last.reset();
+			c->set_ours(true);
+			pipe->send(msg);
+			return;
+		}
+		if (!OpenClipboard(hwnd)) {
+			DWORD error = GetLastError();
+			if (read_retries < kReadRetries) {
+				read_retries++;
+				SetTimer(hwnd, kReadTimer, kReadDelayMs, nullptr);
+			} else {
+				read_retries = 0;
+				SHADE_LOG_INFO("clipboard: cannot open it to read a copy: %s", win_error_text(error).c_str());
+			}
+			return;
+		}
+		read_retries = 0;
+		if (HDROP drop = static_cast<HDROP>(GetClipboardData(CF_HDROP))) {
+			UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+			for (UINT i = 0; i < count; i++) {
+				UINT len = DragQueryFileW(drop, i, nullptr, 0);
+				std::wstring path(len + 1, L'\0');
+				path.resize(DragQueryFileW(drop, i, path.data(), len + 1));
+				if (!path.empty()) {
+					c->add_paths(to_utf8(path));
+				}
+			}
+		}
+		if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
+			if (const auto *p = static_cast<const wchar_t *>(GlobalLock(data))) {
+				size_t len = wcsnlen(p, GlobalSize(data) / sizeof(wchar_t));
+				// Each UTF-16 unit is at least one byte of UTF-8: more is
+				// never sent.
+				if (len <= gdp::kMaxClipboardBytes) {
+					std::string text = to_lf(to_utf8(std::wstring(p, len)));
+					if (text.size() <= gdp::kMaxClipboardBytes) {
+						c->set_text(std::move(text));
+					}
+				}
+				if (c->text().empty() && len > 0) {
+					SHADE_LOG_DEBUG("clipboard: too much text to send");
+				}
+				GlobalUnlock(data);
+			}
+		}
+		if (c->paths_size() == 0 && c->text().empty()) {
+			SHADE_LOG_DEBUG("clipboard: a copy with no text or files (%s)", format_names().c_str());
+		}
+		CloseClipboard();
+		// One copy can tell the listener more than once.
+		if (last && last->text() == c->text() &&
+			std::equal(last->paths().begin(), last->paths().end(), c->paths().begin(), c->paths().end())) {
+			return;
+		}
+		SHADE_LOG_DEBUG("clipboard: %d file(s), %zu byte(s) of text", c->paths_size(), c->text().size());
+		last = *c;
+		pipe->send(msg);
+	}
+
+	// The viewer's text (SetText) on the clipboard, as CF_UNICODETEXT.
+	void put_text() {
+		std::optional<std::string> wire;
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			wire.swap(pending_text);
+		}
+		if (!wire) {
+			return;
+		}
+		std::wstring wide = from_utf8(to_crlf(*wire));
+		size_t bytes = (wide.size() + 1) * sizeof(wchar_t);
+		HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+		if (!mem) {
+			return;
+		}
+		std::memcpy(GlobalLock(mem), wide.c_str(), bytes);
+		GlobalUnlock(mem);
+		bool open = false;
+		for (int i = 0; i < kClipboardTries && !open; i++) {
+			if (i > 0) {
+				Sleep(20);
+			}
+			open = OpenClipboard(hwnd) != FALSE;
+		}
+		if (!open) {
+			SHADE_LOG_INFO("clipboard: cannot open it to paste the viewer's text: %s",
+				win_error_text(GetLastError()).c_str());
+			GlobalFree(mem);
+			return;
+		}
+		EmptyClipboard(); // our offer, if it was there, goes with it
+		if (!SetClipboardData(CF_UNICODETEXT, mem)) {
+			SHADE_LOG_INFO("clipboard: cannot set it: %s", win_error_text(GetLastError()).c_str());
+			GlobalFree(mem);
+		}
+		CloseClipboard();
+	}
 
 	void put_offer() {
 		std::optional<gdp::session::FileList> list;
@@ -799,10 +914,31 @@ struct Helper {
 				self->take_offer_back();
 			}
 			return 0;
+		case kSetTextMessage:
+			if (self) {
+				self->put_text();
+			}
+			return 0;
+		case WM_CLIPBOARDUPDATE:
+			if (self) {
+				SHADE_LOG_DEBUG("clipboard: changed (sequence %lu)", GetClipboardSequenceNumber());
+				self->read_retries = 0;
+				SetTimer(hwnd, kReadTimer, kReadDelayMs, nullptr); // a later change restarts it
+			}
+			return 0;
+		case WM_TIMER:
+			if (wparam == kReadTimer) {
+				KillTimer(hwnd, kReadTimer);
+				if (self) {
+					self->read_clipboard();
+				}
+			}
+			return 0;
 		case kQuitMessage:
 			if (self) {
 				self->take_offer_back();
 			}
+			RemoveClipboardFormatListener(hwnd);
 			DestroyWindow(hwnd);
 			PostQuitMessage(0);
 			return 0;
@@ -837,6 +973,14 @@ int run_files_helper(HANDLE in, HANDLE out) {
 		return 1;
 	}
 	SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&helper));
+	helper.pipe = &pipe;
+	helper.hwnd = hwnd;
+	if (!AddClipboardFormatListener(hwnd)) {
+		SHADE_LOG_ERROR("files helper: cannot watch the clipboard: %s", win_error_text(GetLastError()).c_str());
+	}
+	// What it holds already: a copy made before the viewer came, or while
+	// a helper before this one was gone.
+	helper.read_clipboard();
 
 	// The pipe's reader: offers to the window, answers to the waiting
 	// request. shade-session closing the pipe ends the helper.
@@ -866,7 +1010,14 @@ int run_files_helper(HANDLE in, HANDLE out) {
 			}
 			case files::ToHelper::kRead:
 			case files::ToHelper::kListing: session.answered(std::move(msg)); break;
-			case files::ToHelper::kReadClipboard: pipe.send(read_clipboard()); break;
+			case files::ToHelper::kSetText: {
+				{
+					std::lock_guard<std::mutex> lock(helper.mutex);
+					helper.pending_text = msg.set_text().text();
+				}
+				PostMessageW(hwnd, kSetTextMessage, 0, 0);
+				break;
+			}
 			default: break;
 			}
 			msg.Clear();

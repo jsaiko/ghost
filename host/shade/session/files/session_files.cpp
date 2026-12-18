@@ -7,8 +7,8 @@
 
 namespace shade {
 
-SessionFiles::SessionFiles(SessionServer *server, SessionUser *user, const SessionServer::ViewerTerms &terms,
-	const std::vector<std::string> &copied)
+SessionFiles::SessionFiles(SessionServer *server, SessionUser *user, ClipboardHelper *helper,
+	const SessionServer::ViewerTerms &terms, const std::vector<std::string> &copied)
 	: server_(server), tree_(terms.file_clipboard) {
 	auto user_token = [user] { return user->token(); };
 	receiver_ = std::make_unique<FileReceiver>(user_token, [this](uint64_t error_code) {
@@ -31,13 +31,10 @@ SessionFiles::SessionFiles(SessionServer *server, SessionUser *user, const Sessi
 			};
 		}
 	}
-	// The helper: the viewer's copies pasted here (file-clipboard), and the
-	// session's copies read as the user (clipboard).
-	if (tree_ || terms.clipboard) {
-		client_files_ = std::make_unique<ClientFiles>(user_token,
-			[server](const gdp::session::FileFetch &fetch) { server->send_file_fetch(fetch); });
-	}
+	// The viewer's copies pasted here.
 	if (tree_) {
+		client_files_ = std::make_unique<ClientFiles>(helper,
+			[server](const gdp::session::FileFetch &fetch) { server->send_file_fetch(fetch); });
 		receiver_->on_answer = [this](std::unique_ptr<gdp::Stream> stream, const gdp::session::FileAnswer &answer,
 								   std::vector<uint8_t> first) {
 			client_files_->answer(std::move(stream), answer, std::move(first));
@@ -49,8 +46,8 @@ SessionFiles::SessionFiles(SessionServer *server, SessionUser *user, const Sessi
 }
 
 SessionFiles::~SessionFiles() {
-	// The client's copy off the clipboard, and the helper ended, before the
-	// transfers whose answers it may still be waiting for go.
+	// The client's copy off the clipboard, and the helper's reads failed,
+	// before the transfers whose answers they may still be waiting for go.
 	client_files_.reset();
 	sender_.reset();
 	receiver_.reset();
@@ -78,16 +75,6 @@ void SessionFiles::client_list(const gdp::session::FileList &list) {
 	if (client_files_) {
 		client_files_->add_list(list);
 	}
-}
-
-void SessionFiles::read_clipboard_as_user() {
-	if (client_files_) {
-		client_files_->read_clipboard();
-	}
-}
-
-bool SessionFiles::take_user_clipboard(UserClipboard *out) {
-	return client_files_ && client_files_->take_clipboard(out);
 }
 
 void SessionFiles::poll() {

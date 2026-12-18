@@ -80,11 +80,12 @@ add_executable(shade-session
   session/audio/microphone.cpp
   session/capture/cursor_convert.cpp
   session/capture/dxgi_duplication.cpp
-  session/clipboard/win_clipboard.cpp
+  session/clipboard/user_clipboard.cpp
   session/capture/gdi_capture.cpp
   session/encode/color_convert.cpp
   session/encode/x264_encoder.cpp
   session/files/client_files.cpp
+  session/files/clipboard_helper.cpp
   session/files/client_file_reads.cpp
   session/files/client_file_tree.cpp
   session/files/file_receiver.cpp
