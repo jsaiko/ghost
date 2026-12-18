@@ -18,6 +18,10 @@
 //! theirs under another protocol (the console, RDP, Horizon), which GDP
 //! can't reconnect, is logged out first if they agree, as Horizon does.
 //! There is no streaming a session where it's connected.
+//!
+//! Sessions starting and ending, and viewers coming and going, are
+//! broadcast as HostEvents: what a host joined to Veil reports to it
+//! (broker.rs, gdp-spec.md §13.3).
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -117,6 +121,26 @@ impl Session {
     }
 }
 
+/// What happened to a session, for Veil (gdp-spec.md §13.3). `uid` is the
+/// account's RID, as in session tokens.
+#[derive(Clone, Debug)]
+pub enum HostEvent {
+    SessionStarted { uid: u32, username: String, session_type: String, started_at_unix: i64 },
+    SessionEnded { uid: u32, username: String, reason: String },
+    ViewerAttached { uid: u32, username: String },
+    ViewerDetached { uid: u32, username: String },
+}
+
+/// One running session, for a snapshot of them all.
+#[derive(Clone, Debug)]
+pub struct RunningSession {
+    pub uid: u32,
+    pub username: String,
+    pub session_type: String,
+    pub started_at_unix: i64,
+    pub viewer_attached: bool,
+}
+
 pub struct StartError {
     pub code: u32,
     pub message: String,
@@ -162,6 +186,7 @@ pub struct Sessions {
     by_sid: Mutex<HashMap<String, Arc<Session>>>,
     /// One lock per account: two logins of one user never start two sessions.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    events: tokio::sync::broadcast::Sender<HostEvent>,
 }
 
 pub fn now_unix() -> i64 {
@@ -248,7 +273,37 @@ fn random_hex(bytes: usize) -> String {
 
 impl Sessions {
     pub fn new(config: Config) -> Arc<Self> {
-        Arc::new(Sessions { config, by_sid: Mutex::new(HashMap::new()), locks: Mutex::new(HashMap::new()) })
+        Arc::new(Sessions {
+            config,
+            by_sid: Mutex::new(HashMap::new()),
+            locks: Mutex::new(HashMap::new()),
+            events: tokio::sync::broadcast::channel(256).0,
+        })
+    }
+
+    /// Sessions starting and ending and viewers coming and going, from now on.
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<HostEvent> {
+        self.events.subscribe()
+    }
+
+    /// Every session running now.
+    pub fn snapshot(&self) -> Vec<RunningSession> {
+        let map = self.by_sid.lock().unwrap();
+        map.values()
+            .filter(|s| s.alive())
+            .map(|s| RunningSession {
+                uid: s.account.rid,
+                username: s.account.name.clone(),
+                session_type: s.session_type.clone(),
+                started_at_unix: s.started_at_unix,
+                viewer_attached: s.viewer_attached.load(Ordering::SeqCst),
+            })
+            .collect()
+    }
+
+    fn emit(&self, event: HostEvent) {
+        // No subscriber (no Veil) is no error.
+        let _ = self.events.send(event);
     }
 
     /// Ends every session: closes their channels, which tells each process
@@ -506,6 +561,12 @@ impl Sessions {
             handle_target,
         });
         self.by_sid.lock().unwrap().insert(account.sid.clone(), session.clone());
+        self.emit(HostEvent::SessionStarted {
+            uid: account.rid,
+            username: account.name.clone(),
+            session_type: session.session_type.clone(),
+            started_at_unix: now,
+        });
         tracing::info!(
             "started session {} for {} on port {} (pid {:?}, Windows session {})",
             session.id,
@@ -555,6 +616,12 @@ impl Sessions {
                 match read_frame::<SessionToService, _>(&mut stdout, 64 * 1024).await {
                     Ok(SessionToService { msg: Some(session_to_service::Msg::Viewer(v)) }) => {
                         s.viewer_attached.store(v.attached, Ordering::SeqCst);
+                        let (uid, username) = (s.account.rid, s.account.name.clone());
+                        this.emit(if v.attached {
+                            HostEvent::ViewerAttached { uid, username }
+                        } else {
+                            HostEvent::ViewerDetached { uid, username }
+                        });
                         s.last_active_unix.store(now_unix(), Ordering::SeqCst);
                         tracing::info!(
                             "session {}: viewer {}",
@@ -622,6 +689,11 @@ impl Sessions {
                 }
             }
             tracing::info!("session {} for {} ended (exit code {code:?})", s.id, s.account.name);
+            this.emit(HostEvent::SessionEnded {
+                uid: s.account.rid,
+                username: s.account.name.clone(),
+                reason: if logout { "logged out".into() } else { format!("exit code {code:?}") },
+            });
         });
         Ok(session)
     }

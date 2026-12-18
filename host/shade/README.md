@@ -86,6 +86,33 @@ an RDP client would; if Windows refuses after all, the viewer is closed
 with `SESSION_START_FAILED`. Reconnecting a disconnected session, the
 viewer is redirected once the user is back in it.
 
+### Joining Veil
+
+A host can join a Veil broker (gdp-spec.md §5, §13), as ghostd does:
+Veil then signs users in against its own accounts, lists the hosts each
+may use, and relays their login to the host they pick. With a join token
+from Veil's admin UI, elevated:
+
+```
+shade join veil.example --token <id>.<secret>:sha256:<fingerprint>   [--address HOST] [--broker-only]
+Restart-Service ghost-shade
+shade leave
+```
+
+`shade join` pins Veil's certificate from the token, introduces this host
+with its host certificate, which Veil pins in turn, and writes
+`broker.conf` beside the certificate in `%ProgramData%\ghost\shade`
+(`--state-dir` for another). `--address` is where clients reach this
+host's sessions directly, its DNS name by default. The service, when it
+next starts, keeps a channel to Veil (`gdp-host/1`, `service/src/broker.rs`):
+it dials out, so the host needs no inbound port for it, reconnects with
+backoff when it drops, reports its sessions starting and ending and
+viewers coming and going, and runs each login Veil relays through the
+lobby's own exchange, with the client's address as Veil saw it. With
+`--broker-only` (or `broker_only = true` in `broker.conf`) shade opens no
+lobby of its own, so every login goes through Veil's entitlements.
+`shade leave` tells Veil to forget the host and removes `broker.conf`.
+
 ## ghost-wrds
 
 An RDS protocol provider, as Horizon's `vmwrdspp.dll` is: TermService

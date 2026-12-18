@@ -4,6 +4,10 @@
 //! The lobby (gdp-spec.md §4): one connection, one stream, a strict
 //! exchange. LobbyHello, a password round, SessionList, SessionOpen, and a
 //! Redirect to the user's session -- or a LobbyError and the same close code.
+//!
+//! On a host joined to Veil the same exchange also runs on login streams
+//! Veil opens over the host channel (broker.rs, gdp-spec.md §13.4), with
+//! Veil in the client's place.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -14,6 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::auth::{self, Account};
 use crate::framing::{read_frame, write_frame, FrameError, MAX_FRAME, MAX_PRE_AUTH_FRAME};
+use crate::proto::broker::LoginStreamOpen;
 use crate::proto::lobby::{
     lobby_envelope::Msg, AuthChallenge, AuthMethod, LobbyEnvelope, LobbyError, LobbyErrorCode, Redirect,
     SessionInfo, SessionList, SessionType,
@@ -27,8 +32,8 @@ const AUTH_DEADLINE: Duration = Duration::from_secs(120);
 const FAILURE_DELAY: Duration = Duration::from_secs(2);
 
 /// The one session type this host offers: the Windows desktop.
-const DESKTOP_TYPE: &str = "desktop";
-const DESKTOP_NAME: &str = "Windows desktop";
+pub const DESKTOP_TYPE: &str = "desktop";
+pub const DESKTOP_NAME: &str = "Windows desktop";
 
 pub struct Lobby {
     pub sessions: Arc<Sessions>,
@@ -102,6 +107,50 @@ impl Lobby {
         let _ = tx.finish();
         let _ = tokio::time::timeout(Duration::from_secs(2), tx.stopped()).await;
         conn.close(VarInt::from_u32(code), b"");
+    }
+
+    /// One login Veil relays (§13.4): a LoginStreamOpen naming the client,
+    /// then the exchange above on this stream. Where a direct connection
+    /// would close with no LobbyError, the stream is reset with that code
+    /// instead, and the host channel stays up.
+    pub async fn serve_login_stream(self: Arc<Self>, mut tx: SendStream, mut rx: RecvStream) {
+        let opened = tokio::time::timeout(AUTH_DEADLINE, read_frame::<LoginStreamOpen, _>(&mut rx, MAX_PRE_AUTH_FRAME))
+            .await
+            .map_err(|_| Fail::silent(LobbyErrorCode::LobbyErrorAuthFailed))
+            .and_then(|r| r.map_err(frame_fail));
+        let open = match opened {
+            Ok(open) => open,
+            Err(fail) => {
+                let _ = tx.reset(VarInt::from_u32(fail.code as u32));
+                return;
+            }
+        };
+        // Believed only because it comes over the authenticated host channel.
+        let Ok(ip) = open.forwarded_for.parse::<std::net::IpAddr>() else {
+            tracing::warn!("Veil sent an unparsable client address {:?}", open.forwarded_for);
+            let _ = tx.reset(VarInt::from_u32(LobbyErrorCode::LobbyErrorMalformedFrame as u32));
+            return;
+        };
+        let client_ip = ip.to_canonical().to_string();
+        let peer = format!("{client_ip} via Veil");
+        match self.exchange(&mut tx, &mut rx, &peer, client_ip).await {
+            Ok(()) => {
+                let _ = tx.finish();
+            }
+            Err(fail) => {
+                if !fail.message.is_empty() {
+                    tracing::info!("{peer}: {:?}: {}", fail.code, fail.message);
+                }
+                if fail.send_message {
+                    let _ = send(&mut tx, Msg::Error(LobbyError { code: fail.code as i32, message: fail.message }))
+                        .await;
+                    let _ = tx.finish();
+                } else {
+                    let _ = tx.reset(VarInt::from_u32(fail.code as u32));
+                }
+            }
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), tx.stopped()).await;
     }
 
     async fn exchange(&self, tx: &mut SendStream, rx: &mut RecvStream, peer: &str, client_ip: String) -> Result<(), Fail> {

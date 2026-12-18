@@ -9,9 +9,11 @@
 //! `shade install` sets it up as the ghost-shade Windows service, which
 //! starts each user's session agent in their own Windows session.
 //! `shade serve` runs it in a console instead, for development, serving
-//! only the account it runs as.
+//! only the account it runs as. `shade join` joins it to a Veil broker,
+//! which it then keeps a channel to (broker.rs).
 
 mod auth;
+mod broker;
 mod cert;
 mod framing;
 mod launch;
@@ -22,6 +24,9 @@ mod token;
 mod wrds;
 
 pub mod proto {
+    pub mod broker {
+        include!(concat!(env!("OUT_DIR"), "/ghost.broker.rs"));
+    }
     pub mod lobby {
         include!(concat!(env!("OUT_DIR"), "/gdp.lobby.rs"));
     }
@@ -139,6 +144,34 @@ enum Command {
         #[command(flatten)]
         serve: ServeArgs,
     },
+    /// Join this host to a Veil broker (gdp-spec.md §13.2), with a token
+    /// from Veil's admin UI. Needs an elevated prompt (the service's
+    /// certificate); restart the service afterwards.
+    Join {
+        /// Veil's lobby: host or host:port (default port 4442).
+        veil: String,
+        /// The join token: <id>.<secret>:sha256:<fingerprint>.
+        #[arg(long)]
+        token: String,
+        /// Where clients reach this host's sessions directly (default: its
+        /// DNS name).
+        #[arg(long)]
+        address: Option<String>,
+        /// Accept logins only through Veil: no lobby listener of its own.
+        #[arg(long)]
+        broker_only: bool,
+        /// Join even though this host already is.
+        #[arg(long)]
+        force: bool,
+        /// The state directory (default: the service's).
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    /// Tell Veil to forget this host, and stop joining it.
+    Leave {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
     /// The RDS protocol provider, ghost-wrds: GDP sessions TermService
     /// creates, with no RDP or console session to start from.
     Wrds {
@@ -248,14 +281,24 @@ pub async fn serve(args: ServeArgs, mode: Mode, stop: impl Future<Output = ()>) 
     if mode == Mode::Service {
         service::create_private_dir(&state_dir)?;
     }
-    let cert = cert::load_or_create(&state_dir, &host_name())?;
-    let socket = bind_dual_stack(args.port).with_context(|| format!("binding UDP port {}", args.port))?;
-    let endpoint = quinn::Endpoint::new(
-        quinn::EndpointConfig::default(),
-        Some(server_config(&cert)?),
-        socket,
-        Arc::new(quinn::TokioRuntime),
-    )?;
+    let cert = Arc::new(cert::load_or_create(&state_dir, &host_name())?);
+    let broker = broker::BrokerConfig::load(&state_dir)?;
+    // broker_only: no lobby listener at all, so every login comes through Veil.
+    let endpoint = match &broker {
+        Some(b) if b.broker_only => {
+            tracing::info!("broker_only: no lobby listener; logins come through Veil");
+            None
+        }
+        _ => {
+            let socket = bind_dual_stack(args.port).with_context(|| format!("binding UDP port {}", args.port))?;
+            Some(quinn::Endpoint::new(
+                quinn::EndpointConfig::default(),
+                Some(server_config(&cert)?),
+                socket,
+                Arc::new(quinn::TokioRuntime),
+            )?)
+        }
+    };
 
     let (launch_mode, only_account) = match mode {
         Mode::Console => {
@@ -292,11 +335,15 @@ pub async fn serve(args: ServeArgs, mode: Mode, stop: impl Future<Output = ()>) 
         }),
         only_account,
     });
+    if let Some(b) = broker {
+        tracing::info!("joined to Veil at {} as device {}", b.address, b.device_id);
+        tokio::spawn(broker::run(b, cert.clone(), lobby.clone()));
+    }
 
     tokio::pin!(stop);
     loop {
         tokio::select! {
-            incoming = endpoint.accept() => {
+            incoming = async { match &endpoint { Some(e) => e.accept().await, None => std::future::pending().await } } => {
                 let Some(incoming) = incoming else { break };
                 let lobby = lobby.clone();
                 tokio::spawn(async move {
@@ -311,7 +358,9 @@ pub async fn serve(args: ServeArgs, mode: Mode, stop: impl Future<Output = ()>) 
     }
     tracing::info!("stopping");
     lobby.sessions.shutdown(Duration::from_secs(5)).await;
-    endpoint.close(0u32.into(), b"");
+    if let Some(endpoint) = endpoint {
+        endpoint.close(0u32.into(), b"");
+    }
     Ok(())
 }
 
@@ -400,6 +449,19 @@ fn main() -> Result<()> {
                     Command::Install(args) => service::install(&args),
                     Command::Uninstall => service::uninstall(),
                     Command::SessionTest { seconds, serve } => session_test(seconds, serve).await,
+                    Command::Join { veil, token, address, broker_only, force, state_dir } => {
+                        let dir = state_dir.unwrap_or_else(service::state_dir);
+                        service::create_private_dir(&dir)?;
+                        let cert = cert::load_or_create(&dir, &host_name())
+                            .with_context(|| format!("the host certificate in {} (elevated prompt?)", dir.display()))?;
+                        broker::join(&dir, &cert, &veil, &token, address, broker_only, force).await
+                    }
+                    Command::Leave { state_dir } => {
+                        let dir = state_dir.unwrap_or_else(service::state_dir);
+                        let cert = cert::load_or_create(&dir, &host_name())
+                            .with_context(|| format!("the host certificate in {} (elevated prompt?)", dir.display()))?;
+                        broker::leave(&dir, &cert).await
+                    }
                     Command::Wrds { action } => match action {
                         WrdsCommand::Install { dll } => wrds::install(dll),
                         WrdsCommand::Uninstall => wrds::uninstall(),

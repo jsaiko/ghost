@@ -101,6 +101,13 @@ Limitations section.
   any session's video keeps every viewer's display awake. Per session
   needs the power requests' processes: `powercfg /requests`'s source
   (`CallNtPowerInformation(GetPowerRequestList)`) is undocumented.
+- Joining Veil (`shade join`, `service/src/broker.rs`) is tested against
+  a stand-in for Veil in `cargo test` only (join, hello, snapshot, a
+  relayed login refused, leave), not against a real veild, through
+  Veil's gateway, or with a login that starts a session. shade sends no
+  `LocalLoginTakeover`: shade-session ends with `ENDED_BY_LOCAL_LOGIN`
+  when the console takes a session but doesn't tell the service why, so
+  Veil sees only the `SessionEnded`.
 - Frame rates above 60 Hz need ghost-idd to offer modes at the viewer's
   rate (it gets the rate in `IOCTL_GHOST_IDD_SET_SIZE` and ignores it),
   and a hardware encoder to keep up.
