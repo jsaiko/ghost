@@ -567,8 +567,17 @@ impl Sessions {
                         // resized: `shade serve`'s own is its own size.
                         match s.windows_connection.lock().unwrap().as_ref() {
                             Some(held) => {
-                                tracing::info!("session {}: resizing to {}x{}", s.id, r.width, r.height);
-                                held.set_size(r.width, r.height, r.refresh_mhz / 1000);
+                                tracing::info!(
+                                    "session {}: resizing to {}x{} at {}",
+                                    s.id,
+                                    r.width,
+                                    r.height,
+                                    match r.scale_percent {
+                                        0 => "its scale".to_string(),
+                                        p => format!("{p}%"),
+                                    }
+                                );
+                                held.set_size(r.width, r.height, r.refresh_mhz / 1000, r.scale_percent);
                             }
                             None => tracing::debug!(
                                 "session {}: {}x{} asked for; its Windows session can't be resized",

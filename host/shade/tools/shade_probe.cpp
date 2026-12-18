@@ -16,7 +16,8 @@
 // Options: -s SECONDS (default 5), -o FILE (default probe.h264), -m to move
 // the host's pointer to the middle of the output once, checking input, -r WxH
 // to ask for that size in the hello, -R WxH to ask for it halfway through
-// (ResolutionChange), -l to offer lossless refinement (gdp-spec.md §7.8) and
+// (ResolutionChange), either as WxH@SCALE to ask for a scale too (1.5 is
+// 150%), -l to offer lossless refinement (gdp-spec.md §7.8) and
 // report how much of the output the overlay plane ends up covering exactly,
 // -Z (with -l) to pause refinement at half time and resume at three quarters.
 
@@ -42,8 +43,8 @@ namespace {
 
 void usage() {
 	fprintf(stderr,
-		"usage: shade-probe -h HOST -p PORT -P SHA256 -t TOKEN [-s SECONDS] [-o FILE] [-m] [-r WxH] [-R WxH]\n"
-		"       shade-probe -h HOST -L LOBBY_PORT -K LOBBY_SHA256 -u USER [-s SECONDS] [-o FILE] [-m] [-r WxH] [-R WxH]\n"
+		"usage: shade-probe -h HOST -p PORT -P SHA256 -t TOKEN [-s SECONDS] [-o FILE] [-m] [-r WxH[@S]] [-R WxH[@S]]\n"
+		"       shade-probe -h HOST -L LOBBY_PORT -K LOBBY_SHA256 -u USER [-s SECONDS] [-o FILE] [-m] [-r WxH[@S]] [-R WxH[@S]]\n"
 		"         (password in SHADE_PROBE_PASSWORD)\n");
 }
 
@@ -104,14 +105,18 @@ bool lobby_login(const std::string &host, uint16_t port, const std::string &pin,
 	return ok;
 }
 
-// A size to ask for: in the hello, or as a ResolutionChange halfway through.
+// A size and scale to ask for: in the hello, or as a ResolutionChange halfway
+// through. A scale of 0 is none.
 struct SizeRequests {
 	uint32_t hello_width = 0, hello_height = 0;
+	double hello_scale = 0;
 	uint32_t change_width = 0, change_height = 0;
+	double change_scale = 0;
 };
 
-bool parse_size(const char *v, uint32_t *w, uint32_t *h) {
-	return v && sscanf_s(v, "%ux%u", w, h) == 2;
+// WxH, or WxH@SCALE (1.5 for 150%).
+bool parse_size(const char *v, uint32_t *w, uint32_t *h, double *scale) {
+	return v && sscanf_s(v, "%ux%u@%lf", w, h, scale) >= 2;
 }
 
 int run_session(const Target &target, int seconds, const std::string &out_path, bool move_pointer, bool refine,
@@ -178,8 +183,8 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 						accept_us = gdp::monotonic_us();
 						const gs::DisplayDescriptor &d = a.outputs(0).display();
 						size_plane(d.width(), d.height());
-						printf("accepted: codec %s, %ux%u @ %.2f Hz, encoder %s, user %s on %s, caps:", a.codec().c_str(),
-							d.width(), d.height(), d.refresh_mhz() / 1000.0, a.encoder().c_str(), a.host_user().c_str(),
+						printf("accepted: codec %s, %ux%u @ %.2f Hz, scale %.2f, encoder %s, user %s on %s, caps:", a.codec().c_str(),
+							d.width(), d.height(), d.refresh_mhz() / 1000.0, d.scale(), a.encoder().c_str(), a.host_user().c_str(),
 							a.host_name().c_str());
 						for (const auto &c : a.capabilities()) {
 							printf(" %s", c.c_str());
@@ -200,7 +205,7 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 							env.cursor_shape().argb8888().size());
 					} else if (env.has_displays_changed()) {
 						const gs::DisplayDescriptor &d = env.displays_changed().outputs(0).display();
-						printf("displays changed: %ux%u\n", d.width(), d.height());
+						printf("displays changed: %ux%u, scale %.2f\n", d.width(), d.height(), d.scale());
 						size_plane(d.width(), d.height());
 						report_next_frame = true;
 					}
@@ -221,6 +226,7 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 				gs::DisplayDescriptor *d = hello->add_displays();
 				d->set_width(sizes.hello_width);
 				d->set_height(sizes.hello_height);
+				d->set_scale(sizes.hello_scale);
 			}
 			control->send_message(env);
 		} else if (st == gdp::ConnectionState::kShutdown) {
@@ -300,8 +306,9 @@ int run_session(const Target &target, int seconds, const std::string &out_path, 
 			env.mutable_resolution_change()->set_stream_id(0);
 			env.mutable_resolution_change()->mutable_display()->set_width(sizes.change_width);
 			env.mutable_resolution_change()->mutable_display()->set_height(sizes.change_height);
+			env.mutable_resolution_change()->mutable_display()->set_scale(sizes.change_scale);
 			control->send_message(env);
-			printf("asked for %ux%u\n", sizes.change_width, sizes.change_height);
+			printf("asked for %ux%u, scale %.2f\n", sizes.change_width, sizes.change_height, sizes.change_scale);
 		}
 		if (accepted && control && pause_refine && pause_step < 2 &&
 			now - start >= (uint64_t)seconds * (pause_step == 0 ? 500'000 : 750'000)) {
@@ -402,9 +409,9 @@ int main(int argc, char **argv) {
 			pause_refine = true;
 		} else if (a == "-m") {
 			move_pointer = true;
-		} else if (a == "-r" && parse_size(v, &sizes.hello_width, &sizes.hello_height)) {
+		} else if (a == "-r" && parse_size(v, &sizes.hello_width, &sizes.hello_height, &sizes.hello_scale)) {
 			++i;
-		} else if (a == "-R" && parse_size(v, &sizes.change_width, &sizes.change_height)) {
+		} else if (a == "-R" && parse_size(v, &sizes.change_width, &sizes.change_height, &sizes.change_scale)) {
 			++i;
 		} else {
 			usage();

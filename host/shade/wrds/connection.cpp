@@ -608,12 +608,13 @@ HRESULT Connection::OnDriverUnload(ULONG session_id)
     return S_OK;
 }
 
-void Connection::set_size(uint32_t width, uint32_t height, uint32_t refresh_hz)
+void Connection::set_size(uint32_t width, uint32_t height, uint32_t refresh_hz, uint32_t scale_percent)
 {
     std::lock_guard<std::mutex> lock(idd_mutex_);
     want_width_ = width;
     want_height_ = height;
     want_refresh_ = refresh_hz;
+    want_scale_ = scale_percent;
     send_size_locked();
 }
 
@@ -623,12 +624,13 @@ void Connection::send_size_locked()
         return;
     }
     // Only ghost-idd knows this IOCTL; another IDD (RdpIdd) refuses it.
-    GhostIddSize size{want_width_, want_height_, want_refresh_};
+    GhostIddSize size{want_width_, want_height_, want_refresh_, want_scale_};
     DWORD returned = 0;
     if (DeviceIoControl(idd_driver_, IOCTL_GHOST_IDD_SET_SIZE, &size, sizeof size, nullptr, 0, &returned, nullptr)) {
-        trace(L"display: %ux%u", size.width, size.height);
+        trace(L"display: %ux%u at %u%%", size.width, size.height, size.scale_percent);
     } else {
-        trace(L"display: %ux%u refused (error %lu)", size.width, size.height, GetLastError());
+        trace(L"display: %ux%u at %u%% refused (error %lu)", size.width, size.height, size.scale_percent,
+              GetLastError());
     }
 }
 

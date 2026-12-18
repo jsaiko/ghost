@@ -400,13 +400,15 @@ impl Link {
         self.send(&[2u8]).await
     }
 
-    /// The size the session should be: ghost-idd takes it now, or when it
-    /// loads; another display driver ignores it.
-    pub async fn set_size(&mut self, width: u32, height: u32, refresh_hz: u32) -> Result<()> {
+    /// The size and DPI scale (percent; 0 keeps it) the session should be:
+    /// ghost-idd takes them now, or when it loads; another display driver
+    /// ignores them.
+    pub async fn set_size(&mut self, width: u32, height: u32, refresh_hz: u32, scale_percent: u32) -> Result<()> {
         let mut body = vec![3u8];
         body.extend_from_slice(&width.to_le_bytes());
         body.extend_from_slice(&height.to_le_bytes());
         body.extend_from_slice(&refresh_hz.to_le_bytes());
+        body.extend_from_slice(&scale_percent.to_le_bytes());
         self.send(&body).await
     }
 
@@ -454,8 +456,8 @@ impl Link {
                         }
                     },
                     command = received.recv() => match command {
-                        Some(Command::Size { width, height, refresh_hz }) => {
-                            if let Err(e) = self.set_size(width, height, refresh_hz).await {
+                        Some(Command::Size { width, height, refresh_hz, scale_percent }) => {
+                            if let Err(e) = self.set_size(width, height, refresh_hz, scale_percent).await {
                                 tracing::info!("{label}: {e:#}");
                                 break;
                             }
@@ -475,7 +477,7 @@ impl Link {
 }
 
 enum Command {
-    Size { width: u32, height: u32, refresh_hz: u32 },
+    Size { width: u32, height: u32, refresh_hz: u32, scale_percent: u32 },
 }
 
 /// A connection Link::hold follows; dropping it disconnects the session.
@@ -484,9 +486,9 @@ pub struct Held {
 }
 
 impl Held {
-    /// Asks for the session at this size (Link::set_size).
-    pub fn set_size(&self, width: u32, height: u32, refresh_hz: u32) {
-        let _ = self.commands.send(Command::Size { width, height, refresh_hz });
+    /// Asks for the session at this size and scale (Link::set_size).
+    pub fn set_size(&self, width: u32, height: u32, refresh_hz: u32, scale_percent: u32) {
+        let _ = self.commands.send(Command::Size { width, height, refresh_hz, scale_percent });
     }
 }
 

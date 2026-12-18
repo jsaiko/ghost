@@ -166,6 +166,17 @@ lays the session out at it, and the frames announce the new size. Under
 `shade serve`, its own Windows session keeps its size. `shade-probe -r WxH -R WxH`
 asks for sizes, in the hello and halfway through.
 
+The viewer's scale (`DisplayDescriptor.scale`, gdp-spec.md §6.2) goes the
+same way, in Windows's 25% steps from 100% to 500%, and 100% when the
+viewer sends none: the driver lays the session out with it as the
+monitor's scale factor (`MonitorScaleFactor`), as an RDP client's desktop
+scale factor is. That is a hint, which Windows may override; shade-session
+reports the scale Windows actually draws at (the monitor's effective DPI),
+and announces it when it changes. Programs that don't follow DPI changes
+keep their old size until restarted, as under RDP. `ClientScale` = 0 under
+`HKLM\SOFTWARE\ghost\wrds` leaves sessions their own scale, as wraith's
+`display.client_scale` does. `shade-probe -r WxH@1.5` asks for a scale too.
+
 The pointer is a hardware cursor (`IddCxMonitorSetupHardwareCursor`): Windows
 leaves it out of the frames, and the viewer draws it from the shape and
 position shade-session sends, with no second, lagging copy in the picture.

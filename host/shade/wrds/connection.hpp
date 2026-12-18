@@ -82,9 +82,9 @@ public:
     // Signalled when TermService closes the connection.
     HANDLE closed_event() const { return closed_; }
 
-    // SIZE: the size the session should be, for ghost-idd -- now, or when
-    // its device loads.
-    void set_size(uint32_t width, uint32_t height, uint32_t refresh_hz);
+    // SIZE: the size and DPI scale (percent; 0 keeps it) the session should
+    // be, for ghost-idd -- now, or when its device loads.
+    void set_size(uint32_t width, uint32_t height, uint32_t refresh_hz, uint32_t scale_percent);
 
     // IUnknown
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override;
@@ -159,13 +159,14 @@ private:
     // to their old session and asks again, for that session's.
     std::unique_ptr<InputDevices> input_;
     unsigned long input_session_ = kNoSession;
-    // The session's ghost-idd device (OnDriverLoad), and the size it should
-    // be: CONNECT's, then each SIZE's. Both under idd_mutex_.
+    // The session's ghost-idd device (OnDriverLoad), and the size and scale it
+    // should be: CONNECT's size, then each SIZE's. All under idd_mutex_.
     std::mutex idd_mutex_;
     HANDLE idd_driver_ = nullptr;
     uint32_t want_width_ = 0;
     uint32_t want_height_ = 0;
     uint32_t want_refresh_ = 0;
+    uint32_t want_scale_ = 0;
     // Whether WTS_QUERY_AUDIOENUM_DLL's answer has been logged.
     std::atomic<bool> audio_enum_told_{false};
 };

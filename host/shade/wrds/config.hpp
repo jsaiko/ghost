@@ -21,6 +21,8 @@
 //   AudioCapture   DWORD  whether they include a microphone: 1 (default), 0;
 //                         read by ghost-audio.dll and shade-session, not
 //                         here
+//   ClientScale    DWORD  whether sessions take the viewer's scale: 1
+//                         (default), 0; read by shade-session, not here
 
 #pragma once
 

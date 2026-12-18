@@ -450,8 +450,9 @@ void Listener::serve_client(HANDLE pipe)
                             uint32_t width = r.u32();
                             uint32_t height = r.u32();
                             uint32_t refresh = r.u32();
+                            uint32_t scale = r.u32();
                             if (r.ok()) {
-                                conn->set_size(width, height, refresh);
+                                conn->set_size(width, height, refresh, scale);
                             }
                         }
                     }

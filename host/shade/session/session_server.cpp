@@ -13,6 +13,7 @@
 #include "session.pb.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <map>
 
@@ -32,6 +33,25 @@ constexpr uint64_t kMinRepairIntervalUs = 250'000;
 // How long a ResolutionChange that was passed on waits for frames of the
 // new size before it is answered with the size as it is (§7.2).
 constexpr uint64_t kResizeAnswerUs = 3'000'000;
+// How often the output's scale is checked while a viewer is attached:
+// Windows applies a new one a moment after the layout that asked for it,
+// and nothing in the frames shows it.
+constexpr uint64_t kScalePollUs = 250'000;
+
+// The DPI scale in percent to ask for with a viewer's size (§6.2): its
+// scale in Windows's 25% steps, kept to 100%..500% (Windows has no lower
+// scale), or 100% when it sends none, so that a scale one viewer asked for
+// doesn't outlast it. Windows may still settle on another.
+uint32_t requested_scale_percent(double scale) {
+	if (!std::isfinite(scale) || scale <= 0.0) {
+		return 100;
+	}
+	return (uint32_t)std::clamp(std::lround(scale * 4.0) * 25L, 100L, 500L);
+}
+
+uint32_t scale_percent(double scale) {
+	return (uint32_t)std::lround(scale * 100.0);
+}
 
 } // namespace
 
@@ -160,6 +180,21 @@ void SessionServer::poll() {
 		SHADE_LOG_INFO("the output stayed %dx%d", viewer_->announced_width, viewer_->announced_height);
 		answer_resizes();
 	}
+	// A new scale: answers a ResolutionChange that asked for it (which no
+	// frame of a new size will), or is announced as any change is (§7.2).
+	if (viewer_ && viewer_->accepted && hooks_.output_scale && now - viewer_->scale_checked_us >= kScalePollUs) {
+		viewer_->scale_checked_us = now;
+		double scale = hooks_.output_scale();
+		if (scale_percent(scale) != scale_percent(viewer_->announced_scale)) {
+			SHADE_LOG_INFO("output scale is now %u%%", scale_percent(scale));
+			viewer_->announced_scale = scale;
+			if (viewer_->resize_answers_owed > 0) {
+				answer_resizes();
+			} else {
+				send_displays_changed();
+			}
+		}
+	}
 }
 
 void SessionServer::on_pending_hello(Pending *p, const gs::SessionHello &hello) {
@@ -272,6 +307,10 @@ void SessionServer::accept_viewer(Pending *p, const gs::SessionHello &hello, con
 	v->announced_width = width;
 	v->announced_height = height;
 	v->refresh_mhz = refresh;
+	if (hooks_.output_scale) {
+		v->announced_scale = hooks_.output_scale();
+		v->scale_checked_us = gdp::monotonic_us();
+	}
 
 	gs::ControlEnvelope env;
 	gs::SessionAccept *accept = env.mutable_accept();
@@ -280,7 +319,7 @@ void SessionServer::accept_viewer(Pending *p, const gs::SessionHello &hello, con
 	out->mutable_display()->set_width((uint32_t)width);
 	out->mutable_display()->set_height((uint32_t)height);
 	out->mutable_display()->set_refresh_mhz(refresh);
-	out->mutable_display()->set_scale(1.0);
+	out->mutable_display()->set_scale(v->announced_scale);
 	gs::ColorDescription *color = out->mutable_color();
 	color->set_matrix(v->bt709 ? gs::COLOR_MATRIX_BT709 : gs::COLOR_MATRIX_BT601);
 	color->set_range(gs::COLOR_RANGE_LIMITED);
@@ -532,11 +571,17 @@ bool SessionServer::request_size(const gs::DisplayDescriptor &d) {
 		SHADE_LOG_INFO("viewer asked for %ux%u, which §7.2 refuses", w, h);
 		return false;
 	}
-	if (viewer_ && (int)w == viewer_->announced_width && (int)h == viewer_->announced_height) {
+	const uint32_t scale = config_.client_scale ? requested_scale_percent(d.scale()) : 0;
+	if (viewer_ && (int)w == viewer_->announced_width && (int)h == viewer_->announced_height &&
+		(scale == 0 || scale == scale_percent(viewer_->announced_scale))) {
 		return false;
 	}
-	SHADE_LOG_INFO("viewer asked for %ux%u", w, h);
-	return hooks_.resize_requested && hooks_.resize_requested(w, h, d.refresh_mhz());
+	if (scale) {
+		SHADE_LOG_INFO("viewer asked for %ux%u at %u%%", w, h, scale);
+	} else {
+		SHADE_LOG_INFO("viewer asked for %ux%u", w, h);
+	}
+	return hooks_.resize_requested && hooks_.resize_requested(w, h, d.refresh_mhz(), scale);
 }
 
 void SessionServer::answer_resizes() {
@@ -556,7 +601,7 @@ void SessionServer::send_displays_changed() {
 	out->mutable_display()->set_width((uint32_t)v->announced_width);
 	out->mutable_display()->set_height((uint32_t)v->announced_height);
 	out->mutable_display()->set_refresh_mhz(v->refresh_mhz);
-	out->mutable_display()->set_scale(1.0);
+	out->mutable_display()->set_scale(v->announced_scale);
 	gs::ColorDescription *color = out->mutable_color();
 	color->set_matrix(v->bt709 ? gs::COLOR_MATRIX_BT709 : gs::COLOR_MATRIX_BT601);
 	color->set_range(gs::COLOR_RANGE_LIMITED);

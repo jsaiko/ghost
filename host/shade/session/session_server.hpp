@@ -56,6 +56,9 @@ public:
 		// The microphone stream's format (§6.8, §10.1), if the session has
 		// a microphone; "microphone" is offered then.
 		std::optional<gdp::AudioFormat> microphone;
+		// Whether a viewer's DisplayDescriptor.scale (§6.2) is passed on
+		// with its size; off, the session keeps its own.
+		bool client_scale = true;
 	};
 
 	// What a viewer was accepted with.
@@ -79,12 +82,19 @@ public:
 		std::function<void(const std::vector<uint64_t> &seqs, bool unknown)> frames_lost;
 		// The output size the session reports; asked at accept time.
 		std::function<void(int *width, int *height, uint32_t *refresh_mhz)> output_size;
+		// The scale Windows draws the output at (1.0 is 96 DPI); asked at
+		// accept time and every kScalePollUs while a viewer is attached,
+		// since a scale change shows in no frame.
+		std::function<double()> output_scale;
 		std::function<void(const gdp::session::InputEnvelope &)> input;
 		// The viewer wants the output this size (its hello's first display,
-		// or a ResolutionChange), already checked against §7.2. If the
-		// output does change, the frames say so (send_video_frame). Returns
-		// whether it was passed on to something that may resize the output.
-		std::function<bool(uint32_t width, uint32_t height, uint32_t refresh_mhz)> resize_requested;
+		// or a ResolutionChange), already checked against §7.2, and this DPI
+		// scale in percent (100-500; 0 leaves it as it is). If the output
+		// does change, the frames say so (send_video_frame), and
+		// output_scale the scale. Returns whether it was passed on to
+		// something that may resize the output.
+		std::function<bool(uint32_t width, uint32_t height, uint32_t refresh_mhz, uint32_t scale_percent)>
+			resize_requested;
 		// The viewer sent LogoutRequest (§7.10): end the desktop session.
 		// Ending it closes the viewer with SESSION_ENDED, which is the
 		// request's only answer.
@@ -158,6 +168,10 @@ private:
 		int announced_width = 0;
 		int announced_height = 0;
 		uint32_t refresh_mhz = 60000;
+		// The scale last reported (OutputDescriptor.display.scale), and when
+		// output_scale was last asked.
+		double announced_scale = 1.0;
+		uint64_t scale_checked_us = 0;
 		// Loss repair (§7.5): the newest lost frame already acted on.
 		bool have_reported_loss = false;
 		uint32_t newest_lost = 0;
@@ -195,8 +209,9 @@ private:
 	void on_input(const gdp::session::InputEnvelope &env);
 	void on_stats(const gdp::session::StatsReport &stats);
 	void send_displays_changed();
-	// Passes a size the viewer asked for to resize_requested, if §7.2
-	// allows it and it isn't the size already. Returns whether it did.
+	// Passes a size and scale the viewer asked for to resize_requested, if
+	// §7.2 allows the size and they aren't the output's already. Returns
+	// whether it did.
 	bool request_size(const gdp::session::DisplayDescriptor &d);
 	// Sends the DisplaysChanged still owed to ResolutionChanges.
 	void answer_resizes();

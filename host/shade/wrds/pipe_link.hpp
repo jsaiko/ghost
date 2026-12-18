@@ -21,8 +21,9 @@
 //     1 CONNECT       user, domain, password (strings), width, height (u32),
 //                     client name, client address (strings)
 //     2 DISCONNECT
-//     3 SIZE          width, height, refresh rate in Hz (u32; 0 is 60): the
-//                     size the session should be, passed to ghost-idd now or
+//     3 SIZE          width, height, refresh rate in Hz (u32; 0 is 60), DPI
+//                     scale in percent (u32; 0 keeps it): the size and scale
+//                     the session should be, passed to ghost-idd now or
 //                     once it loads (idd/ghost_idd_ioctl.h)
 //   ghost-wrds -> shade.exe
 //     101 TRACE        text: what TermService just did, for shade's log

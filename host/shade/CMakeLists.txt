@@ -77,7 +77,7 @@ target_link_libraries(shade-session PRIVATE
   OpenSSL::Crypto
   "${X264_LIBRARY}"
   Opus::opus
-  d3d11 dxgi winmm wtsapi32
+  d3d11 dxgi shcore winmm wtsapi32
 )
 
 # A headless session client for testing shade-session where spectre can't

@@ -30,6 +30,7 @@
 
 #include <windows.h>
 
+#include <shellscalingapi.h>
 #include <timeapi.h>
 #include <wtsapi32.h>
 
@@ -68,6 +69,31 @@ bool audio_capture_enabled() {
 		return true;
 	}
 	return v != 0;
+}
+
+// ClientScale DWORD under ghost-wrds's key: whether the session takes the
+// viewer's scale with its size (gdp-spec.md §6.2), as wraith's
+// display.client_scale. 1, the default, or 0 to leave the session's own.
+bool client_scale_enabled() {
+	DWORD v = 1;
+	DWORD size = sizeof v;
+	if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ghost\\wrds", L"ClientScale", RRF_RT_REG_DWORD, nullptr, &v,
+			&size) != ERROR_SUCCESS) {
+		return true;
+	}
+	return v != 0;
+}
+
+// The scale Windows draws the monitor showing `output` at: its effective
+// DPI over 96. This process is per-monitor DPI aware, so it's the real one.
+double monitor_scale(const RECT &output) {
+	HMONITOR monitor = MonitorFromRect(&output, MONITOR_DEFAULTTOPRIMARY);
+	UINT dpi_x = 0;
+	UINT dpi_y = 0;
+	if (FAILED(GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpi_x, &dpi_y)) || dpi_x == 0) {
+		return 1.0;
+	}
+	return dpi_x / 96.0;
 }
 
 BOOL WINAPI on_console_ctrl(DWORD) {
@@ -334,6 +360,7 @@ int main(int argc, char **argv) {
 	sc.host_user = !init.user_name().empty() ? init.user_name() : shade::current_user_name();
 	sc.host_name = shade::computer_name();
 	sc.bitrate_ceiling_bps = pc.bitrate_bps;
+	sc.client_scale = client_scale_enabled();
 
 	// The session's audio (gdp-spec.md §10): its output device, "Remote
 	// Audio (Ghost)", which ghost-audio.dll gives only the sessions
@@ -400,7 +427,7 @@ int main(int argc, char **argv) {
 	hooks.keyframe_requested = [&] { pipeline.request_keyframe(); };
 	hooks.refine_paused = [&](bool paused) { pipeline.set_refine_paused(paused); };
 	hooks.frames_lost = [&](const std::vector<uint64_t> &seqs, bool unknown) { pipeline.frames_lost(seqs, unknown); };
-	hooks.resize_requested = [&](uint32_t w, uint32_t h, uint32_t refresh_mhz) {
+	hooks.resize_requested = [&](uint32_t w, uint32_t h, uint32_t refresh_mhz, uint32_t scale_percent) {
 		// Only the service can resize the Windows session, and only one it
 		// had TermService create; started by hand, the output stays as is.
 		if (!service) {
@@ -410,6 +437,7 @@ int main(int argc, char **argv) {
 		msg.mutable_resize()->set_width(w);
 		msg.mutable_resize()->set_height(h);
 		msg.mutable_resize()->set_refresh_mhz(refresh_mhz);
+		msg.mutable_resize()->set_scale_percent(scale_percent);
 		service->send(msg);
 		return true;
 	};
@@ -432,6 +460,7 @@ int main(int argc, char **argv) {
 		pipeline.output_size(w, h);
 		*refresh_mhz = (uint32_t)fps * 1000;
 	};
+	hooks.output_scale = [&] { return monitor_scale(pipeline.output_rect()); };
 	hooks.clipboard_received = [&](const std::string &text) { clipboard.set_text(text); };
 	hooks.clipboard_text = [&] { return clipboard.current(); };
 	hooks.microphone_reset = [&] { microphone.reset(); };
