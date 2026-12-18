@@ -390,6 +390,7 @@ What it does now:
   screen awake for someone else's video.
 - Support reports, as `wraith --report`: run inside the session,
   `"%ProgramFiles%\ghost\shade\shade-session.exe" --report [DIRECTORY]`
+  (in PowerShell, `& "$env:ProgramFiles\ghost\shade\shade-session.exe" --report`)
   writes `ghost-report-<date>-<time>.zip` (default: the desktop) with
   what the running shade-session negotiated and its rate control's state,
   the viewer's own report (`DiagnosticsRequest`, §7.11, 5 s to answer),
