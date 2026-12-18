@@ -29,16 +29,6 @@ constexpr int64_t kPumpIntervalUs = 16'667;
 // backlog drains on the transport's schedule, and a few ms past that is
 // noise next to the backlog limit (tens of ms) that closed the gate.
 constexpr int64_t kGatePollUs = 4'000;
-// Above this many pixels (2560x1600) x264 encodes at most kLargeOutputFps:
-// it can't make 60 frames a second at 4K, and the frames it does make look
-// better with the bits of 30 than of 60.
-constexpr int64_t kFullRatePixels = 2560 * 1600;
-constexpr int kLargeOutputFps = 30;
-
-// The frame rate to encode a w x h output at, for a viewer asking `fps`.
-int encode_fps(int fps, int w, int h) {
-	return (int64_t)w * h > kFullRatePixels ? std::min(fps, kLargeOutputFps) : std::max(1, fps);
-}
 
 } // namespace
 
@@ -265,7 +255,7 @@ void VideoPipeline::encode_and_push(bool force_keyframe) {
 	}
 	uint32_t bitrate = bitrate_bps_;
 	if (!encoder_.is_open() || encoder_.width() != w || encoder_.height() != h) {
-		if (!encoder_.open(w, h, encode_fps(config_.fps, w, h), bitrate, matrix)) {
+		if (!encoder_.open(w, h, config_.fps, bitrate, matrix)) {
 			return;
 		}
 		applied_bitrate_ = bitrate;
@@ -439,7 +429,7 @@ void VideoPipeline::run() {
 		}
 
 		now = (int64_t)gdp::monotonic_us();
-		const int64_t interval_us = 1'000'000 / encode_fps(config_.fps, source_->width(), source_->height());
+		const int64_t interval_us = 1'000'000 / std::max(1, config_.fps);
 		bool want_keyframe = keyframe_requested_;
 		bool due = (dirty || want_keyframe || refresh_requested_) && source_->has_image() && now >= next_due_us;
 		if (due && !send_allowed_) {
