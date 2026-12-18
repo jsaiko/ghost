@@ -27,6 +27,22 @@ constexpr DWORD kOpenRetryMs = 10;
 constexpr UINT_PTR kReadRetryTimer = 1;
 constexpr UINT kReadRetryMs = 100;
 constexpr int kReadRetries = 20;
+// The clipboard's sequence number is also polled this often: a change made
+// by a program at another integrity level than this one (SYSTEM, under the
+// service) isn't always announced to it.
+constexpr UINT_PTR kPollTimer = 2;
+constexpr UINT kPollMs = 250;
+
+// The formats a clipboard holds, for a log line. The clipboard is open.
+std::string format_names() {
+	std::string out;
+	for (UINT f = EnumClipboardFormats(0); f != 0; f = EnumClipboardFormats(f)) {
+		wchar_t name[128];
+		int n = GetClipboardFormatNameW(f, name, 128);
+		out += (out.empty() ? "" : ", ") + (n > 0 ? to_utf8(std::wstring(name, (size_t)n)) : std::to_string(f));
+	}
+	return out.empty() ? "none" : out;
+}
 
 // Wire text (LF) to the clipboard's (CRLF), and back. A lone CR is left
 // as it is either way.
@@ -95,6 +111,10 @@ void WinClipboard::run(HANDLE ready, std::string *error) {
 		SetEvent(ready);
 		return;
 	}
+	// The notification comes from whoever changed the clipboard, which
+	// under the service is a program of lower integrity than SYSTEM.
+	ChangeWindowMessageFilterEx(hwnd, WM_CLIPBOARDUPDATE, MSGFLT_ALLOW, nullptr);
+	SetTimer(hwnd, kPollTimer, kPollMs, nullptr);
 	if (!AddClipboardFormatListener(hwnd)) {
 		*error = "cannot watch the clipboard: " + win_error_text(GetLastError());
 		DestroyWindow(hwnd);
@@ -124,6 +144,9 @@ LRESULT CALLBACK WinClipboard::window_proc(HWND hwnd, UINT msg, WPARAM wparam, L
 	case WM_TIMER:
 		if (wparam == kReadRetryTimer) {
 			KillTimer(hwnd, kReadRetryTimer);
+			self->read();
+		} else if (wparam == kPollTimer && GetClipboardSequenceNumber() != self->read_sequence_ &&
+				   self->read_retries_ == 0) {
 			self->read();
 		}
 		return 0;
@@ -169,6 +192,8 @@ void WinClipboard::read() {
 		files_.clear();
 		return;
 	}
+	// Taken before reading: a change while it reads is read again.
+	DWORD sequence = GetClipboardSequenceNumber();
 	if (!open()) {
 		DWORD error = GetLastError();
 		if (read_retries_ < kReadRetries) {
@@ -179,6 +204,8 @@ void WinClipboard::read() {
 		}
 		return;
 	}
+	read_sequence_ = sequence;
+	read_retries_ = 0;
 	std::vector<std::string> files;
 	if (HDROP drop = static_cast<HDROP>(GetClipboardData(CF_HDROP))) {
 		UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
@@ -203,6 +230,9 @@ void WinClipboard::read() {
 			}
 			GlobalUnlock(data);
 		}
+	}
+	if (files.empty() && wide.empty() && !too_big) {
+		SHADE_LOG_INFO("clipboard: a copy with no text or files (%s)", format_names().c_str());
 	}
 	CloseClipboard();
 	std::string text = to_lf(to_utf8(wide));

@@ -69,6 +69,9 @@ private:
 	// Clipboard-thread only: reads that couldn't open the clipboard and are
 	// being tried again on a timer.
 	int read_retries_ = 0;
+	// The clipboard's sequence number at the last read, for the poll that
+	// catches a change whose WM_CLIPBOARDUPDATE never came.
+	DWORD read_sequence_ = 0;
 	std::string pending_; // for write(), from set_text()
 };
 
