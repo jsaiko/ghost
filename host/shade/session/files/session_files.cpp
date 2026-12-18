@@ -66,6 +66,7 @@ void SessionFiles::copied_files_changed(const std::vector<std::string> &paths) {
 	// What was asked for, not what comes of it: a copy taken back before its
 	// list is built must still send the empty one.
 	last_list_empty_ = paths.empty();
+	SHADE_LOG_DEBUG("files: listing %zu copied file(s) and folder(s) for the viewer", paths.size());
 	sender_->set_list(paths, tree_, [this](const gdp::session::FileList &list) { server_->send_file_list(list); });
 }
 

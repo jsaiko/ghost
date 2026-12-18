@@ -66,6 +66,9 @@ private:
 	bool changed_ = false;
 	std::vector<std::string> files_;
 	bool files_changed_ = false;
+	// Clipboard-thread only: reads that couldn't open the clipboard and are
+	// being tried again on a timer.
+	int read_retries_ = 0;
 	std::string pending_; // for write(), from set_text()
 };
 

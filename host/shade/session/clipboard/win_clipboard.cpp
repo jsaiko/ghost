@@ -21,6 +21,12 @@ constexpr UINT kMsgWrite = WM_APP + 1;
 // how far apart, to try again.
 constexpr int kOpenTries = 10;
 constexpr DWORD kOpenRetryMs = 10;
+// A change it couldn't read even so -- Explorer holds the clipboard open
+// while it renders a file list -- is read again on a timer, this often and
+// this many times, rather than lost.
+constexpr UINT_PTR kReadRetryTimer = 1;
+constexpr UINT kReadRetryMs = 100;
+constexpr int kReadRetries = 20;
 
 // Wire text (LF) to the clipboard's (CRLF), and back. A lone CR is left
 // as it is either way.
@@ -112,7 +118,14 @@ LRESULT CALLBACK WinClipboard::window_proc(HWND hwnd, UINT msg, WPARAM wparam, L
 	auto *self = reinterpret_cast<WinClipboard *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 	switch (msg) {
 	case WM_CLIPBOARDUPDATE:
+		self->read_retries_ = 0;
 		self->read();
+		return 0;
+	case WM_TIMER:
+		if (wparam == kReadRetryTimer) {
+			KillTimer(hwnd, kReadRetryTimer);
+			self->read();
+		}
 		return 0;
 	case kMsgWrite: {
 		std::string text;
@@ -150,10 +163,20 @@ void WinClipboard::read() {
 	// copied here, and nothing to send back.
 	static const UINT client_files = RegisterClipboardFormatW(kClientFilesFormat);
 	if (IsClipboardFormatAvailable(client_files)) {
+		// Forgotten, not reported: the viewer holds its own copy now, and
+		// the session copying the same files again must still send them.
+		std::lock_guard<std::mutex> lock(mutex_);
+		files_.clear();
 		return;
 	}
 	if (!open()) {
-		SHADE_LOG_DEBUG("clipboard: cannot open it: %s", win_error_text(GetLastError()).c_str());
+		DWORD error = GetLastError();
+		if (read_retries_ < kReadRetries) {
+			read_retries_++;
+			SetTimer(hwnd_, kReadRetryTimer, kReadRetryMs, nullptr);
+		} else {
+			SHADE_LOG_INFO("clipboard: cannot open it to read a copy: %s", win_error_text(error).c_str());
+		}
 		return;
 	}
 	std::vector<std::string> files;
@@ -194,6 +217,7 @@ void WinClipboard::read() {
 		changed_ = true;
 	}
 	if (files != files_) {
+		SHADE_LOG_INFO("clipboard: %zu file(s) and folder(s) copied in the session", files.size());
 		files_ = std::move(files);
 		files_changed_ = true;
 	}

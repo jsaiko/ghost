@@ -74,6 +74,9 @@ FileSender::~FileSender() {
 void FileSender::set_list(const std::vector<std::string> &paths, bool tree, ListReady ready) {
 	uint64_t id = ++requested_list_;
 	TokenRef user = paths.empty() ? nullptr : user_();
+	if (!paths.empty() && !user) {
+		SHADE_LOG_INFO("file: %zu file(s) copied, but nobody is signed in to list them as", paths.size());
+	}
 	folders_.run<gdp::LocalFileList>(
 		[id, paths, tree, user] {
 			// Listed as the user, or not at all: nothing goes to the viewer
@@ -84,7 +87,7 @@ void FileSender::set_list(const std::vector<std::string> &paths, bool tree, List
 			}
 			return gdp::LocalFileList::build(id, paths, tree);
 		},
-		[this, id, ready = std::move(ready)](gdp::LocalFileList files) {
+		[this, id, n_paths = paths.size(), ready = std::move(ready)](gdp::LocalFileList files) {
 			if (id != requested_list_) {
 				return; // the user copied something else while this was read
 			}
@@ -97,6 +100,9 @@ void FileSender::set_list(const std::vector<std::string> &paths, bool tree, List
 			List &list = lists_[id];
 			list.files = std::move(files);
 			list.last_used_us = now;
+			if (list.files.size() == 0 && n_paths > 0) {
+				SHADE_LOG_INFO("file: none of the %zu copied file(s) could be listed as the session's user", n_paths);
+			}
 			if (list.files.size() > 0) {
 				SHADE_LOG_INFO("file: the clipboard holds %d copied file(s) for the viewer (%zu entries listed)",
 					(int)std::count_if(list.files.listing().files().begin(), list.files.listing().files().end(),
