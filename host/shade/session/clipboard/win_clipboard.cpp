@@ -138,6 +138,7 @@ LRESULT CALLBACK WinClipboard::window_proc(HWND hwnd, UINT msg, WPARAM wparam, L
 	auto *self = reinterpret_cast<WinClipboard *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 	switch (msg) {
 	case WM_CLIPBOARDUPDATE:
+		SHADE_LOG_DEBUG("clipboard: changed (WM_CLIPBOARDUPDATE, sequence %lu)", GetClipboardSequenceNumber());
 		self->read_retries_ = 0;
 		self->read();
 		return 0;
@@ -147,6 +148,8 @@ LRESULT CALLBACK WinClipboard::window_proc(HWND hwnd, UINT msg, WPARAM wparam, L
 			self->read();
 		} else if (wparam == kPollTimer && GetClipboardSequenceNumber() != self->read_sequence_ &&
 				   self->read_retries_ == 0) {
+			SHADE_LOG_DEBUG("clipboard: changed (poll, sequence %lu, last read %lu)", GetClipboardSequenceNumber(),
+				self->read_sequence_);
 			self->read();
 		}
 		return 0;
@@ -186,6 +189,7 @@ void WinClipboard::read() {
 	// copied here, and nothing to send back.
 	static const UINT client_files = RegisterClipboardFormatW(kClientFilesFormat);
 	if (IsClipboardFormatAvailable(client_files)) {
+		SHADE_LOG_DEBUG("clipboard: holds the viewer's own files");
 		// Forgotten, not reported: the viewer holds its own copy now, and
 		// the session copying the same files again must still send them.
 		std::lock_guard<std::mutex> lock(mutex_);
@@ -196,6 +200,7 @@ void WinClipboard::read() {
 	DWORD sequence = GetClipboardSequenceNumber();
 	if (!open()) {
 		DWORD error = GetLastError();
+		SHADE_LOG_DEBUG("clipboard: cannot open it (try %d): %s", read_retries_ + 1, win_error_text(error).c_str());
 		if (read_retries_ < kReadRetries) {
 			read_retries_++;
 			SetTimer(hwnd_, kReadRetryTimer, kReadRetryMs, nullptr);
