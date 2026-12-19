@@ -114,6 +114,16 @@ bool key_exists(const std::wstring &path) {
 	return true;
 }
 
+// A string value under HKEY_USERS; empty if there's none.
+std::wstring read_str(const std::wstring &path, const wchar_t *name) {
+	wchar_t buf[MAX_PATH];
+	DWORD size = sizeof buf;
+	if (RegGetValueW(HKEY_USERS, path.c_str(), name, RRF_RT_REG_SZ, nullptr, buf, &size) != ERROR_SUCCESS) {
+		return {};
+	}
+	return buf;
+}
+
 // How often the watch looks even without a change notice: one can be
 // missed while the key it watches is replaced.
 constexpr DWORD kWatchPollMs = 5000;
@@ -163,6 +173,36 @@ void ExplorerDrives::restore() {
 	}
 }
 
+void ExplorerDrives::sweep(const std::wstring &sid) {
+	const std::wstring ns = namespace_key(sid);
+	HKEY key = nullptr;
+	if (RegOpenKeyExW(HKEY_USERS, ns.c_str(), 0, KEY_READ, &key) != ERROR_SUCCESS) {
+		return;
+	}
+	std::vector<std::wstring> stale;
+	wchar_t clsid[64];
+	for (DWORD i = 0;; ++i) {
+		DWORD len = 64;
+		if (RegEnumKeyExW(key, i, clsid, &len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) {
+			break;
+		}
+		bool ours = false;
+		for (const auto &[name, e] : shown_) {
+			ours = ours || (e.sid == sid && e.clsid == clsid);
+		}
+		const std::wstring target =
+		    read_str(sid + L"_Classes\\CLSID\\" + clsid + L"\\Instance\\InitPropertyBag", L"Target");
+		if (!ours && target.rfind(L"\\\\tsclient\\", 0) == 0) {
+			stale.emplace_back(clsid);
+		}
+	}
+	RegCloseKey(key);
+	for (const std::wstring &c : stale) {
+		remove(Entry{sid, c});
+		SHADE_LOG_INFO("drives: took %ls, left by an earlier shade, out of This PC", c.c_str());
+	}
+}
+
 void ExplorerDrives::watch(std::wstring sid) {
 	HANDLE changed = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 	if (!changed) {
@@ -204,6 +244,7 @@ void ExplorerDrives::show(const std::string &dos_name, const std::string &label)
 		return;
 	}
 	std::lock_guard<std::mutex> lock(mutex_);
+	sweep(sid);
 	if (auto it = shown_.find(dos_name); it != shown_.end()) {
 		remove(it->second);
 		shown_.erase(it);

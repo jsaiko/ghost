@@ -19,6 +19,11 @@
 // just after Windows takes the drives: a thread watches the key and puts
 // back what it loses, as long as anything is shown.
 //
+// The keys outlive a shade that ends without hiding its drives (as when
+// ghostd's restart has the session reconnected): showing a drive first
+// takes out any \\tsclient entry in the session's This PC that this one
+// didn't add. Windows' own RDP doesn't serve a GDP session, so none is its.
+//
 // shade runs as SYSTEM, which may write the user's hive; the user is the
 // one signed in to the session when a drive is shown. Any thread.
 #pragma once
@@ -54,6 +59,9 @@ private:
 	};
 
 	void remove(const Entry &e);
+	// Takes out the \\tsclient entries in the session's This PC that aren't
+	// in shown_; under mutex_.
+	void sweep(const std::wstring &sid);
 	// Puts back the This PC entries Explorer dropped; under mutex_.
 	void restore();
 	void watch(std::wstring sid);
