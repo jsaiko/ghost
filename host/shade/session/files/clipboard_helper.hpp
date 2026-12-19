@@ -34,6 +34,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -62,7 +63,9 @@ public:
 
 	// To the helper, if it is running; false if not.
 	bool send(const files::ToHelper &msg);
-	// Puts the viewer's text (wire form) on the clipboard.
+	// Puts the viewer's text (wire form) on the clipboard; if the helper
+	// isn't running yet (a viewer sends its text as it attaches, often
+	// before Windows has signed the user in), once it starts.
 	void set_text(const std::string &text);
 
 	// What serves the helper's reads of the viewer's files; null fails them.
@@ -92,6 +95,7 @@ private:
 	bool wanted_ = false;
 	uint64_t next_try_us_ = 0;  // poll()'s next start, after one that failed or died
 	bool told_no_user_ = false; // "nobody is signed in" is logged once
+	std::optional<std::string> pending_text_; // set_text()'s, for a helper not yet started
 };
 
 } // namespace shade

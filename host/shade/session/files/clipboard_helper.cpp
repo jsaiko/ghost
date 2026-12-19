@@ -89,9 +89,15 @@ bool ClipboardHelper::send(const files::ToHelper &msg) {
 void ClipboardHelper::set_text(const std::string &text) {
 	files::ToHelper msg;
 	msg.mutable_set_text()->set_text(text);
-	if (!send(msg)) {
-		SHADE_LOG_INFO("clipboard: no clipboard helper running; the viewer's text isn't on the clipboard");
+	if (send(msg)) {
+		pending_text_.reset();
+		return;
 	}
+	if (!pending_text_) {
+		SHADE_LOG_INFO("clipboard: no clipboard helper running yet; the viewer's text goes on the clipboard when "
+					   "it starts");
+	}
+	pending_text_ = text; // only the latest counts
 }
 
 void ClipboardHelper::set_reads(std::shared_ptr<ClientFileReads> reads) {
@@ -208,6 +214,11 @@ bool ClipboardHelper::start() {
 	server_ = std::thread(serve, pipe_, shared_, alive_);
 	told_no_user_ = false;
 	SHADE_LOG_INFO("clipboard: started the clipboard helper (pid %lu)", pi.dwProcessId);
+	if (pending_text_) {
+		std::string text = std::move(*pending_text_);
+		pending_text_.reset();
+		set_text(text);
+	}
 	return true;
 }
 
