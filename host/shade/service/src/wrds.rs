@@ -609,6 +609,10 @@ pub struct Link {
     session_id: Option<u32>,
     /// The connection's RDPDR channel, registered with rdpdr.sys.
     rdpdr_channel: Option<RdpDr>,
+    /// The session whose user TermService last said signed in (frame 103).
+    /// That can come before the session's RDPDR channel, which is then told
+    /// once it's registered.
+    logged_on: Option<u32>,
 }
 
 fn put_str(body: &mut Vec<u8>, s: &str) {
@@ -689,6 +693,7 @@ impl Link {
             termservice: expected,
             session_id: None,
             rdpdr_channel: None,
+            logged_on: None,
         };
         link.send(&body).await?;
         Ok(link)
@@ -729,6 +734,7 @@ impl Link {
             103 => {
                 let session_id = f.u32()?;
                 self.session_id = Some(session_id);
+                self.logged_on = Some(session_id);
                 if let Some(channel) = self.rdpdr_channel.as_mut().filter(|c| c.session_id == session_id) {
                     match channel.log_on() {
                         Ok(()) => tracing::info!("rdpdr.sys knows session {session_id}'s user signed in"),
@@ -770,12 +776,20 @@ impl Link {
             return "the RDPDR channel came before any session; not registering it".to_string();
         };
         match RdpDr::connect(self.termservice, session_id) {
-            Ok(channel) => {
-                self.rdpdr.send_replace(Some(channel.client.clone()));
-                let note = format!(
+            Ok(mut channel) => {
+                let mut note = format!(
                     "registered an RDPDR channel with rdpdr.sys for session {session_id} (instance {:#x})",
                     channel.instance_id
                 );
+                // The user signed in before the channel came: rdpdr.sys
+                // tells shade's client so only once it's told itself.
+                if self.logged_on == Some(session_id) {
+                    match channel.log_on() {
+                        Ok(()) => note.push_str("; it knows the user signed in"),
+                        Err(e) => note.push_str(&format!("; {e}")),
+                    }
+                }
+                self.rdpdr.send_replace(Some(channel.client.clone()));
                 self.rdpdr_channel = Some(channel);
                 note
             }
