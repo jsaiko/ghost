@@ -82,7 +82,11 @@ to log it out). So the lobby lists it with `other_protocol` (gdp-spec.md
 without it, the lobby refuses with `OTHER_PROTOCOL_SESSION`. ghost-wrds
 marks its sessions with a client product id of its own ("GD",
 `WTSClientProductId`), which is how ghostd tells a disconnected GDP
-session from one RDP left. The other way round, the console or another
+session from one RDP left. A session disconnected by its connection
+breaking -- ghostd stopping, to be updated -- reads product id 0, as the
+console's does, so ghostd also remembers the sessions it connected, by id
+and logon time, in `gdp-sessions` in `%ProgramData%\ghost\shade`, and
+forgets one logged out or taken over. The other way round, the console or another
 client taking a GDP session ends the viewer, with `ENDED_BY_LOCAL_LOGIN`
 (the console) or `TAKEN_OVER`. The host never streams a session where it's
 connected; watching one alongside its user would be shadowing, which it

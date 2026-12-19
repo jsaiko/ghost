@@ -453,6 +453,7 @@ impl Sessions {
                         });
                     }
                     *s.windows_connection.lock().unwrap() = Some(held);
+                    launch::gdp_sessions::remember(windows_session);
                     // The new connection's devices: the old ones went with
                     // the old connection.
                     s.pass_input_devices(devices).await;
@@ -634,6 +635,12 @@ impl Sessions {
         if let Some(rdpdr) = rdpdr {
             session.follow_channels(rdpdr);
         }
+        // Remembered as GDP's, for after a restart of this service; one
+        // still at Windows's sign-in screen once the user is signed in (it
+        // has no logon time before).
+        if session.windows_connection.lock().unwrap().is_some() && signing_in.is_none() {
+            launch::gdp_sessions::remember(spawned.windows_session);
+        }
 
         // Started at Windows's sign-in screen: end the session if Windows
         // doesn't sign the user in to it after all.
@@ -644,6 +651,7 @@ impl Sessions {
                 let why = match tokio::time::timeout(wrds::SIGN_IN_TIMEOUT, signing_in).await {
                     Ok(Ok(Ok(id))) if id == windows_session => {
                         tracing::info!("session {}: {} is signed in to Windows session {id}", s.id, s.account.name);
+                        launch::gdp_sessions::remember(id);
                         return;
                     }
                     Ok(Ok(Ok(id))) => format!(
@@ -737,6 +745,14 @@ impl Sessions {
                     // Under `ghostd serve` it runs in this process's own
                     // Windows session, which isn't the viewer's to end.
                     None => tracing::info!("session {}: not logging off under ghostd serve", s.id),
+                }
+            }
+            // Logged out, or under another protocol now: no longer GDP's.
+            // Kept otherwise (this service stopping, shade failing): the
+            // session is disconnected, for GDP to reconnect.
+            if logout || matches!(ending, Some(ENDED_BY_LOCAL_LOGIN | TAKEN_OVER)) {
+                if let Some(id) = s.windows_session {
+                    launch::gdp_sessions::forget(id);
                 }
             }
             s.alive.store(false, Ordering::SeqCst);
