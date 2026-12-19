@@ -274,6 +274,7 @@ void ClipboardHelper::serve(std::shared_ptr<HelperPipe> pipe, std::shared_ptr<Sh
 		}
 		case files::FromHelper::kRead: {
 			files::ToHelper reply;
+			reply.set_request(msg.request());
 			files::ReadReply *r = reply.mutable_read();
 			auto it = open.find(msg.read().handle());
 			if (it == open.end()) {
@@ -295,6 +296,7 @@ void ClipboardHelper::serve(std::shared_ptr<HelperPipe> pipe, std::shared_ptr<Sh
 		case files::FromHelper::kClose: open.erase(msg.close().handle()); break;
 		case files::FromHelper::kListing: {
 			files::ToHelper reply;
+			reply.set_request(msg.request());
 			files::ListingReply *r = reply.mutable_listing();
 			std::vector<gdp::session::FileListing> frames;
 			std::shared_ptr<ClientFileReads> source = reads();

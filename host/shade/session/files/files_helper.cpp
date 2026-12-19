@@ -132,21 +132,24 @@ HRESULT hglobal_medium(const void *data, size_t size, STGMEDIUM *medium) {
 }
 
 // shade, as the main thread sees it: one request at a time, each
-// waiting for its answer, which the pipe's reader thread hands over.
+// waiting for its answer, which the pipe's reader thread hands over. Each
+// request that waits is numbered, so an answer that comes after its
+// request timed out is dropped rather than taken for the next one's.
 class Session {
 public:
 	explicit Session(HelperPipe *pipe) : pipe_(pipe) {}
 
 	// Sends `request` and, if `reply`, waits for the answer. False if
-	// shade is gone, or didn't answer in time (then nothing more is
-	// asked: a late answer would be taken for the next one's).
-	bool call(const files::FromHelper &request, files::ToHelper *reply) {
+	// shade is gone, or didn't answer in time.
+	bool call(files::FromHelper request, files::ToHelper *reply) {
 		{
 			std::lock_guard<std::mutex> lock(mutex_);
 			if (broken_) {
 				return false;
 			}
 			answer_.reset();
+			awaited_ = reply ? ++next_request_ : 0;
+			request.set_request(awaited_);
 		}
 		if (!pipe_->send(request)) {
 			std::lock_guard<std::mutex> lock(mutex_);
@@ -159,9 +162,9 @@ public:
 		std::unique_lock<std::mutex> lock(mutex_);
 		if (!changed_.wait_for(lock, std::chrono::milliseconds(kCallTimeoutMs),
 				[&] { return answer_.has_value() || broken_; })) {
-			SHADE_LOG_ERROR("files: shade didn't answer; reads stop here");
-			broken_ = true;
+			SHADE_LOG_ERROR("files: shade didn't answer request %llu", (unsigned long long)awaited_);
 		}
+		awaited_ = 0;
 		if (!answer_) {
 			return false;
 		}
@@ -173,6 +176,10 @@ public:
 	// From the reader thread.
 	void answered(files::ToHelper msg) {
 		std::lock_guard<std::mutex> lock(mutex_);
+		if (msg.request() == 0 || msg.request() != awaited_) {
+			SHADE_LOG_DEBUG("files: dropping the answer to request %llu", (unsigned long long)msg.request());
+			return;
+		}
 		answer_ = std::move(msg);
 		changed_.notify_all();
 	}
@@ -190,6 +197,8 @@ private:
 	std::condition_variable changed_;
 	std::optional<files::ToHelper> answer_;
 	bool broken_ = false;
+	uint64_t awaited_ = 0; // the request being waited for; 0: none
+	uint64_t next_request_ = 0;
 	uint64_t next_handle_ = 0; // the main thread's
 };
 

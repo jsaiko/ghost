@@ -36,6 +36,8 @@ message ToHelper {
     ListingReply listing = 4;
     SetText set_text = 5;
   }
+  // On a ReadReply or ListingReply: the request it answers.
+  uint64 request = 6;
 }
 
 // Put this list on the clipboard, in place of what is there.
@@ -74,6 +76,10 @@ message FromHelper {
     Listing listing = 4;
     ClipboardChanged clipboard_changed = 5;
   }
+  // On a Read or a Listing: a number of the helper's, new for each, which
+  // the answer carries back. A request it stopped waiting for may still be
+  // answered; that answer is dropped.
+  uint64 request = 6;
 }
 
 // What the clipboard holds: sent once as the helper starts, and again

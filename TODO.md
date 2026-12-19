@@ -90,9 +90,9 @@ Limitations section.
   against shade-probe by hand, and with spectre under the service for
   copy and paste of files and text both ways. Untested: a copy made while
   detached listed on reconnect, and the viewer's text sent before Windows
-  has signed the user in reaching the clipboard once the helper starts.
-  A helper whose read of shade timed out stays unable to read until it
-  is restarted, which no longer happens with each viewer.
+  has signed the user in reaching the clipboard once the helper starts,
+  and a helper's read timing out (its late answer dropped by request
+  number, the next read served).
 - Rate control and FEC (`host/shade/session/rate/`) are tested only
   against shade-probe over loopback, with loss made in the probe: the
   parity adapting and repair keyframes spaced by profile. Untested: the
@@ -118,10 +118,9 @@ Limitations section.
 - Joining Veil (`ghostd join`, `service/src/broker.rs`) is tested against
   a stand-in for Veil in `cargo test` only (join, hello, snapshot, a
   relayed login refused, leave), not against a real veild, through
-  Veil's gateway, or with a login that starts a session. ghostd sends no
-  `LocalLoginTakeover`: shade ends with `ENDED_BY_LOCAL_LOGIN`
-  when the console takes a session but doesn't tell the service why, so
-  Veil sees only the `SessionEnded`.
+  Veil's gateway, or with a login that starts a session. A console
+  login's `LocalLoginTakeover` (shade's `SessionEnding` with
+  `ENDED_BY_LOCAL_LOGIN`) is unit-tested only.
 - Frame rates above 60 Hz need ghost-idd to offer modes at the viewer's
   rate (it gets the rate in `IOCTL_GHOST_IDD_SET_SIZE` and ignores it),
   and a hardware encoder to keep up.
