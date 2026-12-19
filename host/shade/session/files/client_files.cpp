@@ -51,7 +51,7 @@ void ClientFiles::add_list(const gdp::session::FileList &list) {
 		return;
 	}
 	files::ToHelper msg;
-	msg.mutable_offer()->set_list(list.SerializeAsString());
+	*msg.mutable_offer()->mutable_list() = list;
 	if (!helper_->send(msg)) {
 		SHADE_LOG_ERROR("files: the clipboard helper is gone; the viewer's copy isn't on the clipboard");
 		return;

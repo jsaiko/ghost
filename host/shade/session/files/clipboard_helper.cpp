@@ -290,8 +290,8 @@ void ClipboardHelper::serve(std::shared_ptr<HelperPipe> pipe, std::shared_ptr<Sh
 			if (source &&
 				source->post_listing({msg.listing().list_id(), msg.listing().index()})->listing(&frames, kReadTimeoutMs)) {
 				r->set_ok(true);
-				for (const gdp::session::FileListing &f : frames) {
-					r->add_frames(f.SerializeAsString());
+				for (gdp::session::FileListing &f : frames) {
+					*r->add_frames() = std::move(f);
 				}
 			}
 			pipe->send(reply);

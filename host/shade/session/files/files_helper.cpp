@@ -246,14 +246,8 @@ bool remote_listing(Session *session, uint64_t list_id, uint32_t index,
 	if (!session->call(msg, &reply) || !reply.has_listing() || !reply.listing().ok()) {
 		return false;
 	}
-	frames->clear();
-	for (const std::string &bytes : reply.listing().frames()) {
-		gdp::session::FileListing frame;
-		if (!frame.ParseFromString(bytes)) {
-			return false;
-		}
-		frames->push_back(std::move(frame));
-	}
+	auto *got = reply.mutable_listing()->mutable_frames();
+	frames->assign(std::make_move_iterator(got->begin()), std::make_move_iterator(got->end()));
 	return true;
 }
 
@@ -989,13 +983,9 @@ int run_files_helper(HANDLE in, HANDLE out) {
 		while (pipe.receive(&msg)) {
 			switch (msg.msg_case()) {
 			case files::ToHelper::kOffer: {
-				gdp::session::FileList list;
-				if (!list.ParseFromString(msg.offer().list())) {
-					break;
-				}
 				{
 					std::lock_guard<std::mutex> lock(helper.mutex);
-					helper.next = std::move(list);
+					helper.next = std::move(*msg.mutable_offer()->mutable_list());
 				}
 				PostMessageW(hwnd, kOfferMessage, 0, 0);
 				break;

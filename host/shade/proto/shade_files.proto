@@ -25,6 +25,8 @@ syntax = "proto3";
 
 package shade.files;
 
+import "session.proto";  // libgdp/proto
+
 // shade-session -> helper.
 message ToHelper {
   oneof msg {
@@ -32,20 +34,13 @@ message ToHelper {
     Withdraw withdraw = 2;
     ReadReply read = 3;
     ListingReply listing = 4;
-    SetText set_text = 6;
+    SetText set_text = 5;
   }
-  reserved 5;
-}
-
-// Put this text on the clipboard as CF_UNICODETEXT, in place of what is
-// there. No answer.
-message SetText {
-  string text = 1;  // UTF-8, LF line ends (the wire's form)
 }
 
 // Put this list on the clipboard, in place of what is there.
 message Offer {
-  bytes list = 1;  // a gdp.session.FileList, as the viewer sent it
+  gdp.session.FileList list = 1;  // as the viewer sent it
 }
 
 // Take the offer off the clipboard if it is still there.
@@ -61,7 +56,13 @@ message ReadReply {
 // The answer to a Listing.
 message ListingReply {
   bool ok = 1;
-  repeated bytes frames = 2;  // gdp.session.FileListing each
+  repeated gdp.session.FileListing frames = 2;
+}
+
+// Put this text on the clipboard as CF_UNICODETEXT, in place of what is
+// there. No answer.
+message SetText {
+  string text = 1;  // UTF-8, LF line ends (the wire's form)
 }
 
 // helper -> shade-session.
@@ -71,9 +72,8 @@ message FromHelper {
     Read read = 2;
     Close close = 3;
     Listing listing = 4;
-    ClipboardChanged clipboard_changed = 6;
+    ClipboardChanged clipboard_changed = 5;
   }
-  reserved 5;
 }
 
 // What the clipboard holds: sent once as the helper starts, and again
