@@ -61,6 +61,7 @@ message SessionToService {
     ViewerChanged viewer = 3;   // a viewer attached or left
     SessionResize resize = 4;   // the viewer wants the session this size
     SessionLogout logout = 5;   // the viewer asked to end the session; then it exits
+    SessionEnding ending = 6;   // why it is ending, as it stops; then it exits
   }
 }
 
@@ -94,3 +95,11 @@ message SessionResize {
 // with SESSION_ENDED and exits; when it has, the service logs its Windows
 // session off.
 message SessionLogout {}
+
+// The code the session process closes its viewer with (gdp-spec.md §12),
+// sent as it stops, whatever stopped it: the service reports why the
+// session ended to Veil -- ENDED_BY_LOCAL_LOGIN as a LocalLoginTakeover
+// (gdp-spec.md §13.3).
+message SessionEnding {
+  uint32 code = 1;
+}

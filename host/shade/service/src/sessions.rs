@@ -51,6 +51,12 @@ pub const OTHER_PROTOCOL_SESSION: u32 = 25;
 pub const HOST_FULL: u32 = 31;
 pub const SESSION_START_FAILED: u32 = 32;
 
+/// gdp-spec.md §12 codes a session ends with, as shade reports it
+/// (SessionEnding).
+const SESSION_ENDED: u32 = 40;
+const ENDED_BY_LOCAL_LOGIN: u32 = 41;
+const TAKEN_OVER: u32 = 42;
+
 pub struct Session {
     pub id: String,
     pub account: Account,
@@ -123,9 +129,10 @@ impl Session {
 
 /// What happened to a session, for Veil (gdp-spec.md §13.3). `uid` is the
 /// account's RID, as in session tokens.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum HostEvent {
     SessionStarted { uid: u32, username: String, session_type: String, started_at_unix: i64 },
+    LocalLoginTakeover { uid: u32, username: String },
     SessionEnded { uid: u32, username: String, reason: String },
     ViewerAttached { uid: u32, username: String },
     ViewerDetached { uid: u32, username: String },
@@ -612,6 +619,7 @@ impl Sessions {
         let s = session.clone();
         tokio::spawn(async move {
             let mut logout = false;
+            let mut ending = None;
             loop {
                 match read_frame::<SessionToService, _>(&mut stdout, 64 * 1024).await {
                     Ok(SessionToService { msg: Some(session_to_service::Msg::Viewer(v)) }) => {
@@ -658,6 +666,7 @@ impl Sessions {
                         tracing::info!("session {}: the viewer asked to end it", s.id);
                         logout = true;
                     }
+                    Ok(SessionToService { msg: Some(session_to_service::Msg::Ending(e)) }) => ending = Some(e.code),
                     Ok(_) => {}
                     Err(_) => break,
                 }
@@ -689,12 +698,59 @@ impl Sessions {
                 }
             }
             tracing::info!("session {} for {} ended (exit code {code:?})", s.id, s.account.name);
-            this.emit(HostEvent::SessionEnded {
-                uid: s.account.rid,
-                username: s.account.name.clone(),
-                reason: if logout { "logged out".into() } else { format!("exit code {code:?}") },
-            });
+            for event in end_events(s.account.rid, &s.account.name, logout, ending, &format!("exit code {code:?}")) {
+                this.emit(event);
+            }
         });
         Ok(session)
+    }
+}
+
+/// What Veil is told when a session ends: `logout` if the viewer asked
+/// for it, `ending` the code shade said it closed its viewer with, if it
+/// got to say, and `exited` how its process ended otherwise. A console
+/// login is a LocalLoginTakeover and then the SessionEnded, as the Linux
+/// ghostd reports it.
+fn end_events(uid: u32, username: &str, logout: bool, ending: Option<u32>, exited: &str) -> Vec<HostEvent> {
+    let mut events = Vec::new();
+    if ending == Some(ENDED_BY_LOCAL_LOGIN) {
+        events.push(HostEvent::LocalLoginTakeover { uid, username: username.to_string() });
+    }
+    let reason = match ending {
+        _ if logout => "logged out".to_string(),
+        Some(ENDED_BY_LOCAL_LOGIN) => "console login".to_string(),
+        Some(TAKEN_OVER) => "taken over by another client".to_string(),
+        Some(SESSION_ENDED) => "ended".to_string(),
+        Some(c) => format!("ended with code {c}"),
+        None => exited.to_string(),
+    };
+    events.push(HostEvent::SessionEnded { uid, username: username.to_string(), reason });
+    events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ended(reason: &str) -> HostEvent {
+        HostEvent::SessionEnded { uid: 1001, username: "ann".into(), reason: reason.into() }
+    }
+
+    #[test]
+    fn a_console_login_is_a_takeover_then_the_end() {
+        assert_eq!(
+            end_events(1001, "ann", false, Some(ENDED_BY_LOCAL_LOGIN), "exit code 0"),
+            vec![HostEvent::LocalLoginTakeover { uid: 1001, username: "ann".into() }, ended("console login")]
+        );
+    }
+
+    #[test]
+    fn other_ends_are_only_the_end() {
+        assert_eq!(end_events(1001, "ann", true, Some(SESSION_ENDED), "exit code 0"), vec![ended("logged out")]);
+        assert_eq!(end_events(1001, "ann", false, Some(TAKEN_OVER), "x"), vec![ended("taken over by another client")]);
+        assert_eq!(end_events(1001, "ann", false, Some(SESSION_ENDED), "x"), vec![ended("ended")]);
+        assert_eq!(end_events(1001, "ann", false, Some(32), "x"), vec![ended("ended with code 32")]);
+        // Killed before it could say.
+        assert_eq!(end_events(1001, "ann", false, None, "exit code 1"), vec![ended("exit code 1")]);
     }
 }

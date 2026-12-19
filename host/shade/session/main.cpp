@@ -723,6 +723,11 @@ int main(int argc, char **argv) {
 	server.close_viewer(g_end_code);
 	server.poll();
 	SetEvent(g_viewer_closed);
+	if (service) {
+		shade::control::SessionToService msg;
+		msg.mutable_ending()->set_code((uint32_t)g_end_code);
+		service->send(msg);
+	}
 	// Partial files deleted, the viewer's copy off the clipboard.
 	files.reset();
 	pipeline.stop();

@@ -28,7 +28,9 @@ use crate::lobby::{self, Lobby};
 use crate::proto::broker::{
     host_envelope::Msg, HostEnvelope, HostErrorCode, HostHello, HostSessionType, Join, Leave, Snapshot,
 };
-use crate::proto::broker::{RunningSession, SessionEnded, SessionStarted, ViewerAttached, ViewerDetached};
+use crate::proto::broker::{
+    LocalLoginTakeover, RunningSession, SessionEnded, SessionStarted, ViewerAttached, ViewerDetached,
+};
 use crate::sessions::{HostEvent, Sessions};
 
 const ALPN: &[u8] = b"gdp-host/1";
@@ -393,6 +395,9 @@ fn event_msg(event: HostEvent) -> Msg {
     match event {
         HostEvent::SessionStarted { uid, username, session_type, started_at_unix } => {
             Msg::SessionStarted(SessionStarted { uid, username, session_type, started_at_unix })
+        }
+        HostEvent::LocalLoginTakeover { uid, username } => {
+            Msg::LocalLoginTakeover(LocalLoginTakeover { uid, username })
         }
         HostEvent::SessionEnded { uid, username, reason } => Msg::SessionEnded(SessionEnded { uid, username, reason }),
         HostEvent::ViewerAttached { uid, username } => Msg::ViewerAttached(ViewerAttached { uid, username }),
