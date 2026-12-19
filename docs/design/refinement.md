@@ -11,9 +11,9 @@ overlay plane over the decoded video
 stays exact until the host says it changed.
 
 Code: `host/wraith/src/encode/refine/`. The tile policy is explained in
-detail at the top of `tile_tracker.hpp`. shade, the Windows host, has
-its own implementation of the same policy (`host/shade/session/refine/`,
-below).
+detail at the top of `tile_tracker.hpp`. shade, the Windows host's
+streamer, has its own implementation of the same policy
+(`host/shade/session/refine/`, below).
 
 ## Shape
 
@@ -152,7 +152,7 @@ and the pixels of the rects it sends.
 
 ## shade
 
-shade-session implements the same policy independently
+shade implements the same policy independently
 (`host/shade/session/refine/`): the same tiles, settle times, damage
 rule, caps, budget, idle pump, pause and loss repair, and the same
 container from libgdp. What differs is the result of differences in its

@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Starting shade-session. As a plain child of this process (`shade
+//! Starting shade. As a plain child of this process (`ghostd
 //! serve`, for development), or -- as the service, running as LocalSystem
 //! -- inside the user's Windows session, as SYSTEM, the way Horizon's
 //! Blast worker runs: this service's own token moved to that session. So
 //! it can follow the session's input desktop -- Winlogon's while the user
 //! signs in, the lock screen or UAC is up, which is SYSTEM's alone -- and
 //! show and drive all of it, from before the user is signed in. Which
-//! user the session is for, shade-session is told (SessionInit).
+//! user the session is for, shade is told (SessionInit).
 //!
 //! Either way the session's channel is its stdin and stdout, and its
 //! stderr goes where its logs should.
@@ -449,7 +449,7 @@ pub fn spawn_in_session(exe: &Path, args: &[String], session_id: u32, log: File)
     unsafe { CloseHandle(token) };
     let mut spawned = result?;
     spawned.windows_session = session_id;
-    tracing::info!("starting shade-session in Windows session {session_id}");
+    tracing::info!("starting shade in Windows session {session_id}");
     Ok(spawned)
 }
 

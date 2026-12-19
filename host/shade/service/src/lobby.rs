@@ -37,7 +37,7 @@ pub const DESKTOP_NAME: &str = "Windows desktop";
 
 pub struct Lobby {
     pub sessions: Arc<Sessions>,
-    /// Under `shade serve`, sessions start as this process's own user:
+    /// Under `ghostd serve`, sessions start as this process's own user:
     /// nobody else can be served. The service serves everyone.
     pub only_account: Option<Account>,
 }
@@ -163,7 +163,7 @@ impl Lobby {
                 return Err(Fail::new(
                     LobbyErrorCode::LobbyErrorSessionStartFailed,
                     format!(
-                        "this host serves only {} until shade is installed as a service",
+                        "this host serves only {} until ghostd is installed as a service",
                         only.name
                     ),
                 ));

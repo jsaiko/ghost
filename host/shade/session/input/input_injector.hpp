@@ -14,7 +14,7 @@
 // Otherwise (a console or RDP session, which has devices of its own) with
 // SendInput, which reaches only the desktop its thread is attached to and,
 // under UIPI, only windows at or below its integrity level. As the service
-// starts it -- as SYSTEM, in the user's Windows session -- shade-session
+// starts it -- as SYSTEM, in the user's Windows session -- shade
 // follows the input desktop and reaches everything: sign-in, the lock
 // screen, UAC, elevated windows. Started as a user, it reaches none of
 // those.

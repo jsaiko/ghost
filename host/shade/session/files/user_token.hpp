@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 // The account whose files a session's file transfers touch (gdp-spec.md
-// §7.12). Under the service shade-session runs as SYSTEM in the user's
+// §7.12). Under the service shade runs as SYSTEM in the user's
 // Windows session; reading what the user copied, or writing what the viewer
 // sends, as SYSTEM would let a viewer reach files the user can't (any
 // program can put any path on the clipboard) and leave files in Downloads
 // the user doesn't own. So every file operation runs impersonating the user
-// signed in to this Windows session (WTSQueryUserToken); under `shade
+// signed in to this Windows session (WTSQueryUserToken); under `ghostd
 // serve`, where the process runs as the user, as itself.
 #pragma once
 

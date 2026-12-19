@@ -185,7 +185,7 @@ void ReportServer::serve(HANDLE pipe) {
 			host_text = std::move(host_text_);
 			client_text = std::move(client_text_);
 		} else {
-			host_text = "shade-session's network loop did not answer\n";
+			host_text = "shade's network loop did not answer\n";
 			client_text = "not asked\n";
 		}
 		wanted_ = false;

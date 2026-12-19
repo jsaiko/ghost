@@ -7,7 +7,7 @@
 // to the viewer instead (§7.12). The viewer's text goes on the clipboard
 // through the helper too (ClipboardHelper::set_text).
 //
-// shade-session never touches the clipboard itself: under the service it
+// shade never touches the clipboard itself: under the service it
 // runs as SYSTEM, which Windows shows a filtered clipboard (a copy made
 // through OLE, Explorer's, is nothing but "DataObject" to it). The helper
 // runs as the session's user and sees what their programs do.

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! The host certificate (gdp-spec.md §2.3): shade's long-lived lobby
+//! The host certificate (gdp-spec.md §2.3): ghostd's long-lived lobby
 //! identity, which clients pin on first use. Generated once into the state
 //! directory and kept: a new one would make every client warn that the
 //! host's certificate changed.

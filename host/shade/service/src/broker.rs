@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! The host channel, shade's side (gdp-spec.md §13, host/proto/broker.proto):
-//! `shade join` and `shade leave`, and the connection a joined shade keeps to
-//! Veil for as long as it runs. shade dials out, so a host behind NAT needs
-//! no inbound port for Veil's logins. Over it shade reports its sessions
+//! The host channel, ghostd's side (gdp-spec.md §13, host/proto/broker.proto):
+//! `ghostd join` and `ghostd leave`, and the connection a joined ghostd keeps to
+//! Veil for as long as it runs. ghostd dials out, so a host behind NAT needs
+//! no inbound port for Veil's logins. Over it ghostd reports its sessions
 //! (sessions.rs's HostEvents) and runs every login Veil relays on a stream
 //! of its own (lobby.rs's serve_login_stream).
 //!
-//! The connection is mutually authenticated: shade presents its host
+//! The connection is mutually authenticated: ghostd presents its host
 //! certificate, which Veil pinned when the host joined, and pins Veil's,
 //! from the join token. What joining recorded lives in broker.conf in the
 //! state directory, beside the host certificate.
@@ -97,14 +97,14 @@ impl BrokerConfig {
             }
         }
         if cfg.address.is_empty() || !is_sha256_hex(&cfg.cert_sha256) || cfg.device_id.is_empty() {
-            bail!("address, cert_sha256 and device_id go together (`shade join` writes all three)");
+            bail!("address, cert_sha256 and device_id go together (`ghostd join` writes all three)");
         }
         Ok(cfg)
     }
 
     fn to_text(&self) -> String {
         format!(
-            "# Written by `shade join`; `shade leave` removes it. Restart the service after editing.\n\
+            "# Written by `ghostd join`; `ghostd leave` removes it. Restart the service after editing.\n\
              address = \"{}\"\n\
              cert_sha256 = \"{}\"\n\
              device_id = \"{}\"\n\
@@ -300,7 +300,7 @@ fn fqdn() -> String {
     crate::host_name()
 }
 
-/// `shade join <veil> --token <token>`: introduces this host to Veil and
+/// `ghostd join <veil> --token <token>`: introduces this host to Veil and
 /// writes broker.conf in `state_dir`. The service picks it up when it next
 /// starts.
 pub async fn join(
@@ -315,7 +315,7 @@ pub async fn join(
     if let Some(current) = BrokerConfig::load(state_dir)? {
         if !force {
             bail!(
-                "this host is already joined to {} (device {}); run `shade leave` first, or pass --force",
+                "this host is already joined to {} (device {}); run `ghostd leave` first, or pass --force",
                 current.address,
                 current.device_id
             );
@@ -354,14 +354,14 @@ pub async fn join(
     std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
     println!("Joined Veil at {canonical} as device {device_id} ({hostname}; clients reach it at {client_address}).");
     println!("Wrote {}.", path.display());
-    println!("Restart the service to connect: Restart-Service ghost-shade");
+    println!("Restart the service to connect: Restart-Service ghostd");
     if !broker_only {
         println!("To accept logins only through Veil, join with --broker-only, or set broker_only = true there.");
     }
     Ok(())
 }
 
-/// `shade leave`: tells Veil to forget this host, if it can be reached,
+/// `ghostd leave`: tells Veil to forget this host, if it can be reached,
 /// and removes broker.conf either way.
 pub async fn leave(state_dir: &Path, cert: &HostCert) -> Result<()> {
     let Some(cfg) = BrokerConfig::load(state_dir)? else {
@@ -374,7 +374,7 @@ pub async fn leave(state_dir: &Path, cert: &HostCert) -> Result<()> {
     let path = BrokerConfig::path(state_dir);
     std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
     println!("Removed {}.", path.display());
-    println!("Restart the service to drop the connection: Restart-Service ghost-shade");
+    println!("Restart the service to drop the connection: Restart-Service ghostd");
     Ok(())
 }
 
@@ -397,7 +397,7 @@ async fn tell_veil_leave(cfg: &BrokerConfig, cert: &HostCert) -> Result<()> {
     Ok(())
 }
 
-/// The joined host's channel to Veil, for as long as shade runs: connect,
+/// The joined host's channel to Veil, for as long as ghostd runs: connect,
 /// HostHello, Snapshot, then events out and login streams in, reconnecting
 /// with exponential backoff and jitter whenever it drops (§13.1).
 pub async fn run(cfg: BrokerConfig, cert: Arc<HostCert>, lobby: Arc<Lobby>) {
@@ -420,7 +420,7 @@ pub async fn run(cfg: BrokerConfig, cert: Arc<HostCert>, lobby: Arc<Lobby>) {
                 Some(r)
                     if matches!(r.code, HostErrorCode::HostErrorUnknownDevice | HostErrorCode::HostErrorCertMismatch) =>
                 {
-                    tracing::error!("broker: {e}; `shade leave` and join again");
+                    tracing::error!("broker: {e}; `ghostd leave` and join again");
                     backoff = BACKOFF_MAX;
                 }
                 _ => tracing::warn!("broker: the channel to Veil at {} failed: {e:#}", cfg.address),
@@ -631,7 +631,7 @@ mod tests {
         use crate::proto::broker::{HostWelcome, JoinAccepted, Left, LoginStreamOpen};
         use crate::proto::lobby::{lobby_envelope, AuthMethod, AuthResponse, LobbyEnvelope, LobbyErrorCode, LobbyHello};
 
-        let dir = std::env::temp_dir().join(format!("shade-broker-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ghostd-broker-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cert = Arc::new(crate::cert::load_or_create(&dir, "host.test").unwrap());
@@ -692,7 +692,7 @@ mod tests {
             protocol_version: 1,
             client_id: "test".into(),
             auth_method: AuthMethod::Password as i32,
-            username: "shade-broker-test-nobody".into(),
+            username: "ghostd-broker-test-nobody".into(),
         };
         write_frame(&mut ltx, &LobbyEnvelope { msg: Some(lobby_envelope::Msg::Hello(hello)) }).await.unwrap();
         assert!(matches!(lobby_next(&mut lrx).await, lobby_envelope::Msg::AuthChallenge(_)));

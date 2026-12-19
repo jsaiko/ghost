@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
-// The pipe `shade-session --report` (report_cli.hpp) asks the running
-// shade-session through (report_server.hpp): one per Windows session,
+// The pipe `shade --report` (report_cli.hpp) asks the running
+// shade through (report_server.hpp): one per Windows session,
 // \\.\pipe\ghost-shade-report-<session id>. A connection sends kRequest and
 // gets one answer, three length-prefixed texts (a little-endian uint32 byte
-// count, then the bytes): what shade-session knows of the connection, the
+// count, then the bytes): what shade knows of the connection, the
 // viewer's DiagnosticsReport (gdp-spec.md §7.11) or why there is none, and
-// shade-session's recent log. Then the server disconnects it.
+// shade's recent log. Then the server disconnects it.
 #pragma once
 
 #include <windows.h>

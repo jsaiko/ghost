@@ -36,11 +36,11 @@ namespace {
 // Listing the folders a list left unlisted, at paste time: past this,
 // nothing is pasted rather than half a tree.
 constexpr auto kFillTimeout = std::chrono::seconds(60);
-// How long a request waits for shade-session's answer: past its own
+// How long a request waits for shade's answer: past its own
 // backstop on the viewer (twice gdp::kFileReplyTimeoutMs), so an answer
-// always comes first unless shade-session is stuck.
+// always comes first unless shade is stuck.
 constexpr uint32_t kCallTimeoutMs = 3 * gdp::kFileReplyTimeoutMs;
-// The most one request asks for: what shade-session answers at most.
+// The most one request asks for: what shade answers at most.
 constexpr ULONG kMaxRead = 1u << 20;
 // OleSetClipboard while another program has the clipboard open
 // (CLIPBRD_E_CANT_OPEN): tries.
@@ -131,14 +131,14 @@ HRESULT hglobal_medium(const void *data, size_t size, STGMEDIUM *medium) {
 	return S_OK;
 }
 
-// shade-session, as the main thread sees it: one request at a time, each
+// shade, as the main thread sees it: one request at a time, each
 // waiting for its answer, which the pipe's reader thread hands over.
 class Session {
 public:
 	explicit Session(HelperPipe *pipe) : pipe_(pipe) {}
 
 	// Sends `request` and, if `reply`, waits for the answer. False if
-	// shade-session is gone, or didn't answer in time (then nothing more is
+	// shade is gone, or didn't answer in time (then nothing more is
 	// asked: a late answer would be taken for the next one's).
 	bool call(const files::FromHelper &request, files::ToHelper *reply) {
 		{
@@ -159,7 +159,7 @@ public:
 		std::unique_lock<std::mutex> lock(mutex_);
 		if (!changed_.wait_for(lock, std::chrono::milliseconds(kCallTimeoutMs),
 				[&] { return answer_.has_value() || broken_; })) {
-			SHADE_LOG_ERROR("files: shade-session didn't answer; reads stop here");
+			SHADE_LOG_ERROR("files: shade didn't answer; reads stop here");
 			broken_ = true;
 		}
 		if (!answer_) {
@@ -193,7 +193,7 @@ private:
 	uint64_t next_handle_ = 0; // the main thread's
 };
 
-// One read of a file through shade-session, from an offset on.
+// One read of a file through shade, from an offset on.
 class RemoteRead {
 public:
 	RemoteRead(Session *session, uint64_t list_id, uint32_t index, uint64_t offset)
@@ -726,7 +726,7 @@ private:
 };
 
 // The main thread's: its window, what it last put on the clipboard, and
-// what it last told shade-session the clipboard holds.
+// what it last told shade the clipboard holds.
 struct Helper {
 	Session *session = nullptr;
 	HelperPipe *pipe = nullptr;
@@ -742,7 +742,7 @@ struct Helper {
 	// helper's own offer (so the user copying the same again is told).
 	std::optional<files::ClipboardChanged> last;
 
-	// What the clipboard holds, to shade-session (ClipboardChanged) unless
+	// What the clipboard holds, to shade (ClipboardChanged) unless
 	// it was the last thing sent.
 	void read_clipboard() {
 		files::FromHelper msg;
@@ -977,7 +977,7 @@ int run_files_helper(HANDLE in, HANDLE out) {
 	helper.read_clipboard();
 
 	// The pipe's reader: offers to the window, answers to the waiting
-	// request. shade-session closing the pipe ends the helper.
+	// request. shade closing the pipe ends the helper.
 	std::thread reader([&] {
 		files::ToHelper msg;
 		while (pipe.receive(&msg)) {

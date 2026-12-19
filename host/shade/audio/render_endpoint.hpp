@@ -96,7 +96,7 @@ private:
     std::atomic<bool> started_{false};
 
     unsigned long session_;
-    // The session's ring (audio_ring.h), once shade-session has made it.
+    // The session's ring (audio_ring.h), once shade has made it.
     HANDLE mapping_ = nullptr;
     std::atomic<RingHeader*> ring_{nullptr};
 

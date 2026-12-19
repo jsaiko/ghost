@@ -17,19 +17,19 @@ namespace wrds {
 
 namespace {
 
-// SYSTEM (shade.exe) and Administrators (shade wrds test). The provider's
+// SYSTEM (ghostd.exe) and Administrators (ghostd wrds test). The provider's
 // own account (NetworkService, the pipe's owner) needs read and write too:
 // making each further instance is checked against this ACL, for the
 // instance's access and FILE_CREATE_PIPE_INSTANCE. Another NetworkService
 // process could open it as a client, which gets nothing a password it
-// already knows wouldn't; and shade.exe talks only to TermService's server.
+// already knows wouldn't; and ghostd.exe talks only to TermService's server.
 // The test opens its own pipe to the account it runs as.
 #ifndef WRDS_PIPE_SDDL
 #define WRDS_PIPE_SDDL L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;FRFW;;;OW)(A;;FRFW;;;NS)"
 #endif
 constexpr wchar_t kPipeSddl[] = WRDS_PIPE_SDDL;
 
-// How long shade.exe has to send CONNECT, and TermService to close a
+// How long ghostd.exe has to send CONNECT, and TermService to close a
 // connection after it broke.
 constexpr DWORD kConnectTimeoutMs = 10000;
 constexpr DWORD kCloseTimeoutMs = 60000;
@@ -216,7 +216,7 @@ void Listener::accept_loop()
     OVERLAPPED ov{};
     ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     // The first instance must be ours: anyone could have made a pipe of
-    // this name first, to collect what shade.exe sends.
+    // this name first, to collect what ghostd.exe sends.
     bool first = true;
 
     while (WaitForSingleObject(stop_, 0) != WAIT_OBJECT_0) {
@@ -415,7 +415,7 @@ void Listener::serve_client(HANDLE pipe)
                 WRDS_LOG(L"control pipe: client %lu: %s; BrokenConnection: %s", pid, why, hr_text(b, text, 600));
             };
             if (peer_gone) {
-                break_connection(L"shade.exe went away");
+                break_connection(L"ghostd.exe went away");
             }
 
             for (;;) {
@@ -445,7 +445,7 @@ void Listener::serve_client(HANDLE pipe)
                     for (auto& f : frames) {
                         FrameReader r(f);
                         if (r.type() == kDisconnect) {
-                            break_connection(L"shade.exe disconnected");
+                            break_connection(L"ghostd.exe disconnected");
                         } else if (r.type() == kSize) {
                             uint32_t width = r.u32();
                             uint32_t height = r.u32();
@@ -459,7 +459,7 @@ void Listener::serve_client(HANDLE pipe)
                     frames.clear();
                     if (!alive || !link->start_read()) {
                         peer_gone = true;
-                        break_connection(L"shade.exe went away");
+                        break_connection(L"ghostd.exe went away");
                     }
                     continue;
                 }

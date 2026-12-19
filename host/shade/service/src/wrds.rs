@@ -147,7 +147,7 @@ pub fn is_registered() -> bool {
 /// class, and the GDP-Tcp WinStation, a copy of RDP-Tcp's settings with
 /// the provider as its protocol. TermService loads it when it next starts.
 /// `dll` names the DLL to install; by default it's the one beside this
-/// program, or the one `shade install` already put in place.
+/// program, or the one `ghostd install` already put in place.
 pub fn install(dll_src: Option<PathBuf>) -> Result<()> {
     let dir = service::install_dir();
     let dll = dir.join(DLL);
@@ -156,7 +156,7 @@ pub fn install(dll_src: Option<PathBuf>) -> Result<()> {
         None => [std::env::current_exe()?.with_file_name(DLL), dll.clone()]
             .into_iter()
             .find(|p| p.exists())
-            .ok_or_else(|| anyhow!("{DLL} not found beside shade.exe or in {}: name it with --dll", dir.display()))?,
+            .ok_or_else(|| anyhow!("{DLL} not found beside ghostd.exe or in {}: name it with --dll", dir.display()))?,
     };
     if !src.exists() {
         bail!("{} not found", src.display());
@@ -186,7 +186,7 @@ pub fn install(dll_src: Option<PathBuf>) -> Result<()> {
         bail!("cannot copy RDP-Tcp's settings (error {err})");
     }
     station.set_str("LoadableProtocol_Object", CLSID)?;
-    station.set_str("Comment", "ghost GDP sessions (shade)")?;
+    station.set_str("Comment", "ghost GDP sessions (ghostd)")?;
     station.set_str("WdName", "GDP")?;
     station.set_str("WdPrefix", "GDP")?;
     // Never bound: TermService leaves the network to a loadable protocol
@@ -195,7 +195,7 @@ pub fn install(dll_src: Option<PathBuf>) -> Result<()> {
     station.set_dword("PortNumber", 20491)?;
     station.set_dword("fEnableWinStation", 1)?;
     station.set_dword("fLogonDisabled", 0)?;
-    // The provider passes credentials shade.exe has checked: sign in with
+    // The provider passes credentials ghostd.exe has checked: sign in with
     // them rather than asking again.
     station.set_dword("fInheritAutoLogon", 1)?;
     station.set_dword("fPromptForPassword", 0)?;
@@ -326,7 +326,7 @@ impl Link {
                 }
                 Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
                     bail!(
-                        "ghost-wrds is not listening: `shade wrds install`, then restart TermService (see {})",
+                        "ghost-wrds is not listening: `ghostd wrds install`, then restart TermService (see {})",
                         log_dir().join("wrds.log").display()
                     )
                 }
@@ -595,7 +595,7 @@ pub async fn begin_sign_in(request: &ConnectRequest) -> Result<Begun> {
     Ok(Begun { link, session_id, signed_in, devices })
 }
 
-// --- shade wrds test ---
+// --- ghostd wrds test ---
 
 /// Reads a password from the console without echoing it.
 fn prompt_password(prompt: &str) -> Result<Zeroizing<String>> {
@@ -646,7 +646,7 @@ pub async fn test(name: &str, width: u32, height: u32) -> Result<()> {
         password,
         width,
         height,
-        client_name: "shade-wrds-test".into(),
+        client_name: "ghostd-wrds-test".into(),
         client_address: "127.0.0.1".into(),
     };
     let mut link = Link::connect(&request).await?;

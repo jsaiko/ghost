@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
-// Session tokens (gdp-spec.md §4.8), the verifying side. shade.exe mints
-// them with the session's secret; shade-session accepts one if it decodes
+// Session tokens (gdp-spec.md §4.8), the verifying side. ghostd.exe mints
+// them with the session's secret; shade accepts one if it decodes
 // to 56 bytes, hasn't expired, its HMAC checks out against the secret and
 // this session's user id, and its nonce hasn't been used. On Windows the
 // "uid" is the relative identifier (the last sub-authority) of the

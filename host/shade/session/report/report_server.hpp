@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
-// The running shade-session's end of `shade-session --report`
+// The running shade's end of `shade --report`
 // (report_pipe.hpp), wraith's ReportServer for Windows. A thread of its own
 // waits on the pipe; each request is handed to the network loop, which
 // alone may touch the SessionServer, through poll(): the connection's
@@ -9,7 +9,7 @@
 // up to kClientTimeoutMs. The thread adds this process's recent log and
 // answers.
 //
-// shade-session may run as SYSTEM, and the log and the viewer's report are
+// shade may run as SYSTEM, and the log and the viewer's report are
 // the session's user's business only: the pipe answers only a process in
 // this Windows session (GetNamedPipeClientSessionId), takes no remote
 // clients, and is created first so nobody else can serve its name.

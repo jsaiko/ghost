@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
-// The control pipe between shade.exe and ghost-wrds, \\.\pipe\ghost-wrds.
+// The control pipe between ghostd.exe and ghost-wrds, \\.\pipe\ghost-wrds.
 //
 // ghost-wrds is the server: it lives in TermService, which runs as
 // NetworkService, and only SYSTEM and Administrators may open the pipe.
-// shade.exe checks the server is TermService's process before it sends
+// ghostd.exe checks the server is TermService's process before it sends
 // credentials (service/src/wrds.rs).
 //
-// One pipe connection is one RDS connection: shade.exe sends CONNECT, the
+// One pipe connection is one RDS connection: ghostd.exe sends CONNECT, the
 // provider hands TermService a connection and reports what TermService does
 // with it, and closing the pipe (or DISCONNECT) breaks the connection, which
 // leaves the Windows session disconnected, as an RDP client closing would.
@@ -17,7 +17,7 @@
 // fields in order. A u32 is 4 bytes LE; a string is a u32 byte length and
 // that much UTF-8.
 //
-//   shade.exe -> ghost-wrds
+//   ghostd.exe -> ghost-wrds
 //     1 CONNECT       user, domain, password (strings), width, height (u32),
 //                     client name, client address (strings)
 //     2 DISCONNECT
@@ -25,8 +25,8 @@
 //                     scale in percent (u32; 0 keeps it): the size and scale
 //                     the session should be, passed to ghost-idd now or
 //                     once it loads (idd/ghost_idd_ioctl.h)
-//   ghost-wrds -> shade.exe
-//     101 TRACE        text: what TermService just did, for shade's log
+//   ghost-wrds -> ghostd.exe
+//     101 TRACE        text: what TermService just did, for ghostd's log
 //     102 SESSION_ID   session id (u32): the session TermService created
 //     103 LOGGED_ON    session id (u32), user, domain: the user is signed in
 //                      to that session (it may be another one, an old
@@ -36,7 +36,7 @@
 //     106 CLOSED       TermService is done with the connection
 //     107 INPUT_DEVICES keyboard, mouse (u32): the control handles of the
 //                      session's input devices, in TermService's process,
-//                      for shade.exe to duplicate into shade-session, which
+//                      for ghostd.exe to duplicate into shade, which
 //                      sends input through them (input_devices.hpp); 0 when
 //                      the session has none. Sent from GetInputHandles,
 //                      right after SESSION_ID.
@@ -60,7 +60,7 @@ constexpr wchar_t kPipeName[] = WRDS_PIPE_NAME;
 constexpr uint32_t kMaxFrame = 64 * 1024;
 
 // The client product id ghost-wrds gives its sessions (WTSClientProductId),
-// which tells shade.exe a session is GDP's even while it's disconnected:
+// which tells ghostd.exe a session is GDP's even while it's disconnected:
 // "GD". service/src/launch.rs has the same.
 constexpr USHORT kGdpClientProductId = 0x4744;
 

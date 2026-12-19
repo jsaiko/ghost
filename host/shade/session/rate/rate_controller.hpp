@@ -38,7 +38,7 @@ struct NetworkProfileParams {
 	const char *name;
 	uint32_t floor_bps;
 	// Where a session starts, before anything is measured; capped at the
-	// ceiling (shade-session's -b).
+	// ceiling (shade's -b).
 	uint32_t start_bps;
 	// Queuing delay above the recent minimum that counts as saturation.
 	uint32_t delay_threshold_us;
@@ -83,7 +83,7 @@ struct RateSample {
 
 class RateController {
 public:
-	// `ceiling_bps` is shade-session's -b; `profile` what
+	// `ceiling_bps` is shade's -b; `profile` what
 	// SessionHello asked for (AUTO picks one from the handshake RTT and
 	// keeps re-deciding);
 	// `handshake_rtt_us` the QUIC RTT when the session was accepted.

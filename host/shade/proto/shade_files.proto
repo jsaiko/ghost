@@ -1,22 +1,22 @@
 // SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
-// shade-session <-> its clipboard helper (shade-session -F, running as the
+// shade <-> its clipboard helper (shade -F, running as the
 // session's user), over two anonymous pipes the helper inherits. Frames are
 // a u32 LE length, then the message. Never leaves the host.
 //
 // The helper puts the viewer's copied files on the session's clipboard as
-// Explorer's virtual files, and reads them through shade-session when a
+// Explorer's virtual files, and reads them through shade when a
 // paste wants their bytes. Its requests are one at a time: it sends one
 // and waits for the answer before the next (every call Explorer makes into
 // the clipboard's object comes in on the helper's one COM thread).
 //
-// The helper runs as the user, so shade-session treats everything it sends
+// The helper runs as the user, so shade treats everything it sends
 // as the user's own say: it can ask only for the files of lists the viewer
 // sent, which are the user's anyway.
 //
-// It also does all of shade-session's other clipboard work: it watches the
-// clipboard and tells shade-session what each copy holds
+// It also does all of shade's other clipboard work: it watches the
+// clipboard and tells shade what each copy holds
 // (ClipboardChanged), and puts the viewer's text on it (SetText). SYSTEM
 // sees a filtered clipboard -- a copy made through OLE (Explorer's, the
 // helper's own offer) shows it nothing but the "DataObject" format -- and
@@ -27,7 +27,7 @@ package shade.files;
 
 import "session.proto";  // libgdp/proto
 
-// shade-session -> helper.
+// shade -> helper.
 message ToHelper {
   oneof msg {
     Offer offer = 1;
@@ -65,7 +65,7 @@ message SetText {
   string text = 1;  // UTF-8, LF line ends (the wire's form)
 }
 
-// helper -> shade-session.
+// helper -> shade.
 message FromHelper {
   oneof msg {
     Open open = 1;

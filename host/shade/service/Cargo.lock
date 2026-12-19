@@ -350,6 +350,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "ghostd"
+version = "0.6.68"
+dependencies = [
+ "anyhow",
+ "base64",
+ "clap",
+ "hmac",
+ "prost",
+ "prost-build",
+ "protox",
+ "quinn",
+ "rand 0.9.5",
+ "rcgen",
+ "rustls",
+ "sha2",
+ "socket2 0.5.10",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "windows-service",
+ "windows-sys 0.59.0",
+ "zeroize",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -979,31 +1004,6 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
  "digest",
-]
-
-[[package]]
-name = "shade"
-version = "0.6.68"
-dependencies = [
- "anyhow",
- "base64",
- "clap",
- "hmac",
- "prost",
- "prost-build",
- "protox",
- "quinn",
- "rand 0.9.5",
- "rcgen",
- "rustls",
- "sha2",
- "socket2 0.5.10",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "windows-service",
- "windows-sys 0.59.0",
- "zeroize",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Session tokens (gdp-spec.md §4.8), the minting side. shade-session
+//! Session tokens (gdp-spec.md §4.8), the minting side. shade
 //! verifies them (session/token.cpp) with the same secret and the session
 //! user's "uid", which on Windows is the relative identifier of their SID.
 

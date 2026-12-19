@@ -6,7 +6,7 @@
 // (IAudioInputEndpointRT), on the engine's own timer. Its format is the
 // engine's own, 32-bit float, 48 kHz, mono.
 //
-// What it gives is the viewer's microphone, which shade-session decodes
+// What it gives is the viewer's microphone, which shade decodes
 // into the session's mic ring (audio_ring.h) as it arrives off the
 // network. Two clocks, then: the network's, bursty, and the engine's,
 // steady. Reading starts once kTargetFrames are there and keeps about that

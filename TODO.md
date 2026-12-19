@@ -12,8 +12,8 @@ Limitations section.
   Debian nothing hooks ghostlogin in: docs/install/host.md should say
   which line to add to the display manager's PAM stack.
 - ghostd still refuses a login while the user is at the console
-  (`LOCAL_SESSION_ACTIVE`). It could offer what shade does
-  (gdp-spec.md §4.6): list that session with
+  (`LOCAL_SESSION_ACTIVE`). It could offer what the Windows host's
+  ghostd.exe does (gdp-spec.md §4.6): list that session with
   `SessionInfo.other_protocol = "the console"` and, on a `SessionOpen`
   with `log_out_other`, end the local session and start a GDP one.
 
@@ -73,10 +73,10 @@ Limitations section.
   Windows drive list and hidden attribute are compiled (MinGW), not run;
   macOS's `UF_HIDDEN` and `/Volumes` not even compiled.
 
-## shade
+## Windows host (ghostd.exe, shade.exe)
 
 - File transfer (`host/shade/session/files/`) is tested only with
-  shade-session started by hand, as the signed-in user, against
+  shade started by hand, as the signed-in user, against
   shade-probe: a 5 MiB upload (and a second one numbered), fetching an
   Explorer copy (a folder's contents listed), and the viewer's copy
   pasted in a real Explorer window through the clipboard helper.
@@ -93,7 +93,7 @@ Limitations section.
   pasted in Explorer since the change, and anything under the service
   (Explorer copies, text from Notepad and a browser, the viewer's text and
   files, a copy made while detached listed on reconnect). A helper whose
-  read of shade-session timed out stays unable to read until it is
+  read of shade timed out stays unable to read until it is
   restarted, which no longer happens with each viewer.
 - Rate control and FEC (`host/shade/session/rate/`) are tested only
   against shade-probe over loopback, with loss made in the probe: the
@@ -102,19 +102,19 @@ Limitations section.
   Windows; a Linux client through netem, or clumsy), the frame gate
   skipping frames, pacing from spectre's frame trains, an `AUTO` link
   reclassified, and any of it with spectre.
-- Support reports (`shade-session --report`) are tested only with
-  shade-session started by hand as the same user; untested under the
+- Support reports (`shade --report`) are tested only with
+  shade started by hand as the same user; untested under the
   service (a SYSTEM pipe server, the user's report connecting to it) and
   with spectre's DiagnosticsReport.
 - `DesktopState.idle_inhibited` reads the machine's execution state, so
   any session's video keeps every viewer's display awake. Per session
   needs the power requests' processes: `powercfg /requests`'s source
   (`CallNtPowerInformation(GetPowerRequestList)`) is undocumented.
-- Joining Veil (`shade join`, `service/src/broker.rs`) is tested against
+- Joining Veil (`ghostd join`, `service/src/broker.rs`) is tested against
   a stand-in for Veil in `cargo test` only (join, hello, snapshot, a
   relayed login refused, leave), not against a real veild, through
-  Veil's gateway, or with a login that starts a session. shade sends no
-  `LocalLoginTakeover`: shade-session ends with `ENDED_BY_LOCAL_LOGIN`
+  Veil's gateway, or with a login that starts a session. ghostd sends no
+  `LocalLoginTakeover`: shade ends with `ENDED_BY_LOCAL_LOGIN`
   when the console takes a session but doesn't tell the service why, so
   Veil sees only the `SessionEnded`.
 - Frame rates above 60 Hz need ghost-idd to offer modes at the viewer's

@@ -3,7 +3,7 @@
 
 // Compiles the lobby protocol (libgdp/proto/lobby.proto), the host channel
 // to Veil (host/proto/broker.proto, gdp-spec.md §13) and the channel to
-// shade-session (host/shade/proto/shade_control.proto). protox parses the
+// shade (host/shade/proto/shade_control.proto). protox parses the
 // .proto files in Rust, so building needs no protoc.
 fn main() {
     let protos = ["../../../libgdp/proto/lobby.proto", "../../proto/broker.proto", "../proto/shade_control.proto"];

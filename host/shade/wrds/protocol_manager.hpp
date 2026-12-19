@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 // The protocol manager TermService creates for the GDP-Tcp WinStation, and
-// its listener. "Listening" means serving the control pipe: each shade.exe
+// its listener. "Listening" means serving the control pipe: each ghostd.exe
 // connection to it becomes one incoming RDS connection.
 
 #pragma once

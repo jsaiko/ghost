@@ -1,60 +1,62 @@
-# shade
+# The Windows host
 
-shade is ghost's host for Windows: it serves GDP sessions from Windows
-Server, several users per host (RDSH-style), the way VMware Horizon
-serves Blast sessions, without RDP in the display path. It is
-independent of the Linux host (`ghostd`, `wraith`) and shares only
-`libgdp` with the rest of ghost.
+ghost's host for Windows serves GDP sessions from Windows Server, several
+users per host (RDSH-style), the way VMware Horizon serves Blast
+sessions, without RDP in the display path. Its programs are named after
+their Linux counterparts: `ghostd.exe` is the service (on Linux, ghostd
+with ghostseat and ghostauth), and `shade.exe` streams a session (on
+Linux, wraith). They are their own code, independent of the Linux host's,
+and share only `libgdp` with the rest of ghost.
 
 ## Parts
 
 | Part | Language | Status | What it does |
 |---|---|---|---|
-| `shade.exe` | Rust | working | The service: lobby, sign-in, session tokens, starting `shade-session`. |
-| `shade-session.exe` | C++ | working | The session agent: captures, encodes and streams one session's desktop, injects input. |
+| `ghostd.exe` | Rust | working | The service: lobby, sign-in, session tokens, starting `shade`. |
+| `shade.exe` | C++ | working | The session agent: captures, encodes and streams one session's desktop, injects input. |
 | `ghost-wrds.dll` | C++ | experimental | RDS protocol provider: lets TermService create and sign in sessions for GDP connections. |
 | `ghost-idd` | C++ | experimental | Indirect display driver in remote-session mode: each session's display, and frames on the GPU. |
-| `ghost-audio.dll` | C++ | experimental | Remote Desktop audio endpoint enumerator: each session's speakers, whose sound shade-session sends, and its microphone, which the viewer's feeds. |
+| `ghost-audio.dll` | C++ | experimental | Remote Desktop audio endpoint enumerator: each session's speakers, whose sound shade sends, and its microphone, which the viewer's feeds. |
 | `shade-probe.exe` | C++ | dev tool | A headless GDP client, for testing where spectre can't run. |
 
 ```
-spectre-qt ──lobby (gdp/1, UDP 4442)──▶ shade.exe ── stdin/stdout ──▶ shade-session.exe
-spectre ────session (gdp/1, UDP 47100+)──────────────────────────────▶ shade-session.exe
+spectre-qt ──lobby (gdp/1, UDP 4442)──▶ ghostd.exe ── stdin/stdout ──▶ shade.exe
+spectre ────session (gdp/1, UDP 47100+)───────────────────────────────▶ shade.exe
 ```
 
-## shade.exe
+## ghostd.exe
 
-`shade serve` runs the lobby (gdp-spec.md §4) in the foreground:
+`ghostd serve` runs the lobby (gdp-spec.md §4) in the foreground:
 
 - Signs users in with their Windows password (`LogonUserW`, network
   logon): local accounts as `name`, domain ones as `DOMAIN\name` or a UPN.
   Every failure is `AUTH_FAILED`, after a 2 s delay.
 - Offers one session type, `desktop`. A user's running session is
-  reattached to; otherwise `shade-session -S` is started.
+  reattached to; otherwise `shade -S` is started.
 - Sends the session its secret and the port range
   (`proto/shade_control.proto`), takes back its port and certificate
   fingerprint, and redirects the client with a 30 s single-use token
   (§4.8; the "uid" is the RID of the user's SID).
 - Keeps the host certificate in `%LOCALAPPDATA%\ghost\shade`;
-  `shade fingerprint` prints it for clients to pin.
+  `ghostd fingerprint` prints it for clients to pin.
 - Closing it ends its sessions: each is told through its stdin and gets
   5 s to close its viewer.
 
-Under `shade serve`, sessions start in `shade.exe`'s own Windows session,
+Under `ghostd serve`, sessions start in `ghostd.exe`'s own Windows session,
 as its user, so it serves only that user; anyone else is refused with
 `SESSION_START_FAILED` after signing in.
 
 ### The service
 
-`shade install` (elevated) copies `shade.exe`, `shade-session.exe` and
-their DLLs to `%ProgramFiles%\ghost\shade`, registers the `ghost-shade`
+`ghostd install` (elevated) copies `ghostd.exe`, `shade.exe` and
+their DLLs to `%ProgramFiles%\ghost\shade`, registers the `ghostd`
 service there (LocalSystem, automatic start, restarted on failure), opens
 the firewall for the lobby and session ports, and starts it. It takes the
-same options as `serve`; run it again to update. `shade uninstall`
+same options as `serve`; run it again to update. `ghostd uninstall`
 removes it all but the state in `%ProgramData%\ghost\shade` (the host
-certificate, `shade.log`, and each session's log under `logs`).
+certificate, `ghostd.log`, and each session's log under `logs`).
 
-As the service, shade serves every account that can sign in here, each
+As the service, ghostd serves every account that can sign in here, each
 in a Windows session connected to GDP through `ghost-wrds`, with the
 password they gave the lobby: a new one, or their disconnected one. The
 service keeps that connection while their session runs. A running
@@ -70,14 +72,14 @@ to log it out). So the lobby lists it with `other_protocol` (gdp-spec.md
 `SessionOpen` with `log_out_other` logs it out and starts a new session;
 without it, the lobby refuses with `OTHER_PROTOCOL_SESSION`. ghost-wrds
 marks its sessions with a client product id of its own ("GD",
-`WTSClientProductId`), which is how shade tells a disconnected GDP
+`WTSClientProductId`), which is how ghostd tells a disconnected GDP
 session from one RDP left. The other way round, the console or another
 client taking a GDP session ends the viewer, with `ENDED_BY_LOCAL_LOGIN`
-(the console) or `TAKEN_OVER`. shade never streams a session where it's
+(the console) or `TAKEN_OVER`. The host never streams a session where it's
 connected; watching one alongside its user would be shadowing, which it
 doesn't do yet.
 
-`shade-session` runs as SYSTEM in the user's Windows session, as
+`shade` runs as SYSTEM in the user's Windows session, as
 Horizon's Blast worker does, and follows its input desktop: the viewer
 sees and drives Windows's sign-in screens, the lock screen, UAC and
 elevated windows. A new Windows session is streamed from the moment
@@ -88,18 +90,18 @@ viewer is redirected once the user is back in it.
 
 ### Joining Veil
 
-A host can join a Veil broker (gdp-spec.md §5, §13), as ghostd does:
+A host can join a Veil broker (gdp-spec.md §5, §13), as a Linux host does:
 Veil then signs users in against its own accounts, lists the hosts each
 may use, and relays their login to the host they pick. With a join token
 from Veil's admin UI, elevated:
 
 ```
-shade join veil.example --token <id>.<secret>:sha256:<fingerprint>   [--address HOST] [--broker-only]
-Restart-Service ghost-shade
-shade leave
+ghostd join veil.example --token <id>.<secret>:sha256:<fingerprint>   [--address HOST] [--broker-only]
+Restart-Service ghostd
+ghostd leave
 ```
 
-`shade join` pins Veil's certificate from the token, introduces this host
+`ghostd join` pins Veil's certificate from the token, introduces this host
 with its host certificate, which Veil pins in turn, and writes
 `broker.conf` beside the certificate in `%ProgramData%\ghost\shade`
 (`--state-dir` for another). `--address` is where clients reach this
@@ -109,15 +111,15 @@ it dials out, so the host needs no inbound port for it, reconnects with
 backoff when it drops, reports its sessions starting and ending and
 viewers coming and going, and runs each login Veil relays through the
 lobby's own exchange, with the client's address as Veil saw it. With
-`--broker-only` (or `broker_only = true` in `broker.conf`) shade opens no
+`--broker-only` (or `broker_only = true` in `broker.conf`) ghostd opens no
 lobby of its own, so every login goes through Veil's entitlements.
-`shade leave` tells Veil to forget the host and removes `broker.conf`.
+`ghostd leave` tells Veil to forget the host and removes `broker.conf`.
 
 ## ghost-wrds
 
 An RDS protocol provider, as Horizon's `vmwrdspp.dll` is: TermService
 loads it for a WinStation of its own, `GDP-Tcp`, and treats each
-connection it reports as a client to sign in. shade.exe opens one over
+connection it reports as a client to sign in. ghostd.exe opens one over
 the provider's control pipe (`\\.\pipe\ghost-wrds`, SYSTEM and
 Administrators only; the format is in `wrds/pipe_link.hpp`) with the
 credentials it has checked, and TermService creates a session and signs
@@ -125,15 +127,15 @@ the user in, or reconnects their disconnected one, with no RDP client or
 console. Closing the pipe disconnects the session; it stays signed in.
 
 ```
-shade wrds install            (elevated; then restart TermService)
-shade wrds test DOMAIN\user   (elevated; asks for the password)
-shade wrds uninstall
+ghostd wrds install            (elevated; then restart TermService)
+ghostd wrds test DOMAIN\user   (elevated; asks for the password)
+ghostd wrds uninstall
 ```
 
 Restarting TermService disconnects every RDP and Horizon session on the
-host and stops the services that depend on it; `shade wrds install`
+host and stops the services that depend on it; `ghostd wrds install`
 prints the commands. The provider logs every call TermService makes to
-`%ProgramData%\ghost\wrds\wrds.log`, and `shade wrds test` shows them too.
+`%ProgramData%\ghost\wrds\wrds.log`, and `ghostd wrds test` shows them too.
 
 Experimental. On Windows Server 2022 it signs a user in to a new
 session, and reconnects them to their disconnected one, with no RDP or
@@ -155,8 +157,8 @@ Each session gets a keyboard and mouse as an RDP one does, from Windows's
 own `terminpt.sys` (`wrds/input_devices.hpp`): in `GetInputHandles`,
 ghost-wrds creates the software devices `TS_INPT\TS_KBD` and
 `TS_INPT\TS_MOU` for the session, hands TermService their input handles,
-and passes their control handles to shade.exe, which copies them into
-shade-session; the viewer's input goes in through them, as a real
+and passes their control handles to ghostd.exe, which copies them into
+shade; the viewer's input goes in through them, as a real
 keyboard's and mouse's. Without them a session has no mouse, and
 Windows hides its pointer. Only TermService may open the devices, so
 this needs no driver of ours. `InputHandles` is what `GetInputHandles`
@@ -169,7 +171,7 @@ driver (IddCx 1.4) in remote-session mode (`idd/driver.cpp`). TermService
 creates its device for each session, `SWD\RemoteDisplayEnum\ghost_remoteidd&SessionId_N`,
 and it gives the session one monitor at 1920x1080 and takes the frames
 Windows composes for it. The session then has a display output like a
-console's, which shade-session captures with Desktop Duplication, on the
+console's, which shade captures with Desktop Duplication, on the
 GPU (or WARP, with none). It logs to `%ProgramData%\ghost\idd\idd.log`
 (writable by LocalService, which its host process runs as).
 
@@ -185,19 +187,19 @@ reg add HKLM\SOFTWARE\ghost\wrds /v IddHardwareId /d ghost_remoteidd /f
 ```
 
 The session is the size the viewer asks for (`SessionHello.displays`,
-`ResolutionChange`; gdp-spec.md §7.2): shade-session passes it to the
+`ResolutionChange`; gdp-spec.md §7.2): shade passes it to the
 service, which passes it to ghost-wrds, which hands it to the driver
 (`IOCTL_GHOST_IDD_SET_SIZE`, `idd/ghost_idd_ioctl.h`) through the device
 handle TermService gives it; the driver offers the size as a mode and
 lays the session out at it, and the frames announce the new size. Under
-`shade serve`, its own Windows session keeps its size. `shade-probe -r WxH -R WxH`
+`ghostd serve`, its own Windows session keeps its size. `shade-probe -r WxH -R WxH`
 asks for sizes, in the hello and halfway through.
 
 The viewer's scale (`DisplayDescriptor.scale`, gdp-spec.md §6.2) goes the
 same way, in Windows's 25% steps from 100% to 500%, and 100% when the
 viewer sends none: the driver lays the session out with it as the
 monitor's scale factor (`MonitorScaleFactor`), as an RDP client's desktop
-scale factor is. That is a hint, which Windows may override; shade-session
+scale factor is. That is a hint, which Windows may override; shade
 reports the scale Windows actually draws at (the monitor's effective DPI),
 and announces it when it changes. Programs that don't follow DPI changes
 keep their old size until restarted, as under RDP. `ClientScale` = 0 under
@@ -206,16 +208,16 @@ keep their old size until restarted, as under RDP. `ClientScale` = 0 under
 
 The pointer is a hardware cursor (`IddCxMonitorSetupHardwareCursor`): Windows
 leaves it out of the frames, and the viewer draws it from the shape and
-position shade-session sends, with no second, lagging copy in the picture.
+position shade sends, with no second, lagging copy in the picture.
 
 Text copied on either side reaches the other's clipboard (`clipboard`,
-gdp-spec.md §7.9; `session/clipboard/user_clipboard.hpp`). shade-session
+gdp-spec.md §7.9; `session/clipboard/user_clipboard.hpp`). shade
 never touches the clipboard itself: under the service it runs as SYSTEM,
 and Windows shows SYSTEM a filtered clipboard, where a copy made through
 OLE (Explorer's, Office's) is nothing but "DataObject". All clipboard
 work is done by the clipboard helper (below), which runs as the user and
 sees what their programs do: it watches the clipboard with a format
-listener, sends shade-session each copy's text and files, and puts the
+listener, sends shade each copy's text and files, and puts the
 viewer's text on it as `CF_UNICODETEXT`. Before anyone has signed in
 there is no clipboard sync: nothing on the sign-in screen is the user's
 to copy.
@@ -238,26 +240,26 @@ Files go both ways too (`file` and `file-clipboard`, gdp-spec.md §7.12;
   (`FILEGROUPDESCRIPTORW`, `FILECONTENTS`), and each file is fetched from
   the viewer as Explorer reads it.
 
-shade-session runs as SYSTEM, and a path on the clipboard is anyone's to
+shade runs as SYSTEM, and a path on the clipboard is anyone's to
 choose, so every file operation is done impersonating the user signed in
 to the session (`WTSQueryUserToken`, `session/files/user_token.hpp`):
 the viewer reads only what the user could, and what it sends is theirs.
 Before anyone has signed in, offers are refused. The virtual files can't
 come from SYSTEM either -- Explorer reads them by calling into the
-clipboard's object over COM -- so shade-session starts itself again as
-the user, `shade-session -F`, a clipboard helper that holds the offer and
-reads through shade-session over a pipe (`session/files/files_helper.hpp`,
+clipboard's object over COM -- so shade starts itself again as
+the user, `shade -F`, a clipboard helper that holds the offer and
+reads through shade over a pipe (`session/files/files_helper.hpp`,
 `session/files/clipboard_helper.hpp`, `proto/shade_files.proto`). It is
 started when the first viewer with `clipboard` comes, once someone is
 signed in, and keeps running, so a copy made while no viewer is attached
 is listed for the next; it is started again if it dies, and tied to
-shade-session by a job object. `FileTransfer` =
+shade by a job object. `FileTransfer` =
 0 under `HKLM\SOFTWARE\ghost\wrds` turns file transfer off for sessions
 started afterwards.
 
 Not yet: encoding from the swap chain here instead of capturing it again.
 
-`shade session-test` starts a session for the account it runs as, as
+`ghostd session-test` starts a session for the account it runs as, as
 the lobby does after a sign-in, and prints `-p PORT -P CERT -t TOKEN`
 for it: the session start and tokens, tested without a password.
 
@@ -278,16 +280,16 @@ The device hands the engine its own endpoint (`IAudioOutputEndpointRT`,
 `audio/render_endpoint.cpp`) and leaves everything else (`IAudioClient`,
 volume, meters) to Windows (`E_NOINTERFACE`). The engine writes the
 session's mix into it, 32-bit float at 48 kHz stereo, a 10 ms pass at a
-time, and the endpoint copies each pass into a ring shade-session made
+time, and the endpoint copies each pass into a ring shade made
 for the Windows session, `Global\ghost-audio-<session id>`
-(`audio/audio_ring.h`); shade-session reads it and sends it to the
+(`audio/audio_ring.h`); shade reads it and sends it to the
 viewer as Opus (gdp-spec.md §10). While nothing plays the engine stops
 the device, and nothing is sent.
 
 The microphone is the same the other way (`IAudioInputEndpointRT`,
 `audio/capture_endpoint.cpp`). A viewer that sends its microphone
 (spectre's `-M`, gdp-spec.md §10.1) sends Opus packets, which
-shade-session decodes, concealing short gaps, into a second ring,
+shade decodes, concealing short gaps, into a second ring,
 `Global\ghost-mic-<session id>`, 32-bit float at 48 kHz mono. The
 endpoint reads it while something in the session records, and keeps
 about 30 ms behind the writer as a jitter buffer. It goes silent and
@@ -302,7 +304,7 @@ logs to `%ProgramData%\ghost\audio\audio.log` (writable by users,
 LocalService and NetworkService, as everything that loads it runs as
 one of them). `AudioPlayback` = 0 under `HKLM\SOFTWARE\ghost\wrds`
 turns session audio off; `AudioCapture` = 0 takes the microphone away
-(and shade-session stops offering `microphone`), for sessions started
+(and shade stops offering `microphone`), for sessions started
 afterwards; `AudioEnumeratorDll` names another enumerator (`rdpendp.dll`,
 Windows's own, gives a device that plays nowhere).
 
@@ -329,14 +331,14 @@ the Group Policy *App Privacy → Let Windows apps access the microphone*
 Not yet: a signature (Microsoft asks for one, so
 that protected processes can load it).
 
-## shade-session
+## shade
 
 Runs inside the session it streams, as that session's user. Under
-`shade.exe` with `-S`; by hand with a fixed port and static token
+`ghostd.exe` with `-S`; by hand with a fixed port and static token
 (gdp-spec.md §6.11):
 
 ```
-shade-session -l 47100 -t SECRET
+shade -l 47100 -t SECRET
 spectre -h HOST -p 47100 -P FINGERPRINT -t SECRET
 ```
 
@@ -389,7 +391,7 @@ What it does now:
 - The viewer's frame rate (`DisplayDescriptor.refresh_mhz`, §6.2): the
   hello's, or 60 Hz for none, and a `ResolutionChange`'s, to the nearest
   whole Hz from 30 to `-r` (60 by default), announced with
-  `DisplaysChanged` and a keyframe. shade-session captures and encodes
+  `DisplaysChanged` and a keyframe. shade captures and encodes
   at it, whatever the output's size. ghost-idd's modes are all 60 Hz, which is as fast as x264 keeps
   up anyway (wraith caps its software encoder there too). The bitrate
   ceiling (`-b`) is 80 Mbit/s by default, as wraith's is.
@@ -400,17 +402,17 @@ What it does now:
   true while any session holds the display, and may keep a viewer's
   screen awake for someone else's video.
 - Support reports, as `wraith --report`: run inside the session,
-  `"%ProgramFiles%\ghost\shade\shade-session.exe" --report [DIRECTORY]`
-  (in PowerShell, `& "$env:ProgramFiles\ghost\shade\shade-session.exe" --report`)
+  `"%ProgramFiles%\ghost\shade\shade.exe" --report [DIRECTORY]`
+  (in PowerShell, `& "$env:ProgramFiles\ghost\shade\shade.exe" --report`)
   writes `ghost-report-<date>-<time>.zip` (default: the desktop) with
-  what the running shade-session negotiated and its rate control's state,
+  what the running shade negotiated and its rate control's state,
   the viewer's own report (`DiagnosticsRequest`, §7.11, 5 s to answer),
-  that shade-session's recent log, shade's switches under
+  that shade's recent log, the host's switches under
   `HKLM\SOFTWARE\ghost\wrds`, and the system, monitors and display
-  adapters. It asks the running shade-session over
+  adapters. It asks the running shade over
   `\.\pipe\ghost-shade-report-<session id>` (`session/report/`), which
   answers only a process in its own Windows session. Nothing is sent
-  anywhere; the logs that cover the whole host (shade.exe's, ghost-wrds',
+  anywhere; the logs that cover the whole host (ghostd.exe's, ghost-wrds',
   ghost-idd's, ghost-audio's) stay with an administrator.
 
 Not yet: hardware encoders (NVENC, AMF, QSV), frame rates above 60 Hz
@@ -428,16 +430,16 @@ cmake -S . -B build-shade -G Ninja ^
   -DVCPKG_MANIFEST_DIR=%CD%\packaging\windows\shade ^
   -DVCPKG_TARGET_TRIPLET=x64-windows ^
   -DGHOST_BUILD_SHADE=ON -DGHOST_BUILD_CLIENT=OFF -DGHOST_BUILD_LAUNCHER=OFF
-cmake --build build-shade --target shade-session shade-probe ghost-wrds ghost-audio shade_token_test shade_refine_test wrds_test
+cmake --build build-shade --target shade shade-probe ghost-wrds ghost-audio shade_token_test shade_refine_test wrds_test
 ctest --test-dir build-shade -R "shade|wrds"
 
 cd host\shade\service
 cargo test
 cargo build --release
-copy target\release\shade.exe ..\..\..\build-shade\bin\
+copy target\release\ghostd.exe ..\..\..\build-shade\bin\
 ```
 
-`shade.exe` looks for `shade-session.exe` next to itself
+`ghostd.exe` looks for `shade.exe` next to itself
 (`--session-exe` otherwise).
 
 ## Testing without a client machine
@@ -446,15 +448,15 @@ Through the lobby, as spectre-qt would (the password is read from the
 environment, never the command line):
 
 ```
-shade serve
+ghostd serve
 set SHADE_PROBE_PASSWORD=...
-shade-probe -h 127.0.0.1 -L 4442 -K <shade fingerprint> -u %USERNAME% -s 5
+shade-probe -h 127.0.0.1 -L 4442 -K <ghostd fingerprint> -u %USERNAME% -s 5
 ```
 
 Straight to a session:
 
 ```
-shade-session -l 47100 -t SECRET
+shade -l 47100 -t SECRET
 shade-probe -h 127.0.0.1 -p 47100 -P FINGERPRINT -t SECRET -s 5 -o out.h264
 ```
 
@@ -466,7 +468,7 @@ the overlay plane ends up covering exactly; `-Z` adds a pause and resume.
 Rate control and FEC: `-e` offers `fec`, `-d PERCENT` drops that share
 of the video and parity datagrams at random, and `-N lan|internet|mobile`
 names the network profile; the probe reports the frames lost and those
-rebuilt from parity, and `shade-session -v` logs each report's rate
+rebuilt from parity, and `shade -v` logs each report's rate
 decision. Dropped in the probe, the loss never reaches QUIC, so it moves
 the parity and the repair keyframes but not the bitrate, and nothing on
 loopback fills the send queue; the bitrate's response to a congested link

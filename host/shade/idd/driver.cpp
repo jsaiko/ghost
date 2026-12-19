@@ -9,7 +9,7 @@
 //
 // It gives the session one monitor, the size the session should be, and
 // takes the frames Windows composes for it -- so the session has a display
-// output, and shade-session, inside it, captures it with Desktop
+// output, and shade, inside it, captures it with Desktop
 // Duplication as it would a console's. (Encoding straight from the swap
 // chain here, which would save that copy, can come later.)
 //
@@ -135,7 +135,7 @@ public:
     SwapChainWorker& operator=(const SwapChainWorker&) = delete;
 
     // Has the monitor's pointer passed to the driver rather than drawn into
-    // the frames: the viewer draws the pointer itself (shade-session sends
+    // the frames: the viewer draws the pointer itself (shade sends
     // its shape and position), and a second, older copy in the picture
     // trails it. Windows forgets this with each new swap chain.
     void setup_hardware_cursor()

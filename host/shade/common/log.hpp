@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
-// shade's logger, shared by every shade process. One line per message on
-// stderr, written whole under a lock so threads never interleave, with a
-// local HH:MM:SS.mmm timestamp and the source file's base name. The
-// SHADE_LOG_* macros are the call-site interface.
+// The logger every C++ program of the Windows host shares. One line per
+// message on stderr, written whole under a lock so threads never
+// interleave, with a local HH:MM:SS.mmm timestamp and the source file's
+// base name. The SHADE_LOG_* macros are the call-site interface.
 #pragma once
 
 #include <sal.h>
@@ -27,7 +27,7 @@ void log_init(LogLevel level);
 bool log_enabled(LogLevel level);
 
 // The last lines written (about kLogRecentBytes of them), oldest first: what
-// a support report (shade-session --report) includes of this process's log,
+// a support report (shade --report) includes of this process's log,
 // which goes wherever its stderr does.
 constexpr size_t kLogRecentBytes = 256 * 1024;
 std::string log_recent();

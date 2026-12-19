@@ -61,7 +61,7 @@ CaptureEndpoint::CaptureEndpoint(unsigned long session) : session_(session)
         },
         this, 0, nullptr);
     AUDIO_LOG(L"capture endpoint %p: created for session %lu%s", this, session_,
-              ring_.load() ? L"" : L", no mic ring yet (no shade-session)");
+              ring_.load() ? L"" : L", no mic ring yet (no shade)");
 }
 
 CaptureEndpoint::~CaptureEndpoint()
@@ -120,7 +120,7 @@ void CaptureEndpoint::service_loop()
     uint64_t last_heard = 0;
     int ticks = 0;
     while (WaitForSingleObject(stop_service_, 500) == WAIT_TIMEOUT) {
-        // shade-session may start after the session's audio does.
+        // shade may start after the session's audio does.
         map_ring();
         if (++ticks % 4 != 0) {
             continue;

@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
-// shade-session: the session agent of shade, the Windows host. Streams the
-// desktop of the session it runs in to one spectre viewer and injects that
-// viewer's input.
+// shade: the session agent of ghost's Windows host, as wraith is of the
+// Linux one. Streams the desktop of the session it runs in to one spectre
+// viewer and injects that viewer's input.
 //
 // Two ways to run:
 //  - by hand, with a fixed port and a static token (gdp-spec.md §6.11);
-//  - under shade.exe (-S), which sends the session secret and a port range
+//  - under ghostd.exe (-S), which sends the session secret and a port range
 //    over stdin, takes the port and certificate fingerprint back on
 //    stdout, and mints the single-use tokens (§4.8) its lobby hands out.
 
@@ -227,9 +227,9 @@ void end_on_sign_out() {
 		WNDCLASSW wc{};
 		wc.lpfnWndProc = on_end_session;
 		wc.hInstance = GetModuleHandleW(nullptr);
-		wc.lpszClassName = L"shade-session";
+		wc.lpszClassName = L"shade";
 		RegisterClassW(&wc);
-		HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"shade-session", WS_POPUP, 0, 0, 0, 0,
+		HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"shade", WS_POPUP, 0, 0, 0, 0,
 			nullptr, nullptr, wc.hInstance, nullptr);
 		if (!hwnd) {
 			SHADE_LOG_ERROR("cannot watch for signing out: %lu", GetLastError());
@@ -247,18 +247,18 @@ void end_on_sign_out() {
 
 void usage() {
 	fprintf(stderr,
-		"usage: shade-session -l PORT [-t TOKEN] [options]\n"
-		"       shade-session -S [options]\n"
-		"       shade-session --report [DIRECTORY]\n"
+		"usage: shade -l PORT [-t TOKEN] [options]\n"
+		"       shade -S [options]\n"
+		"       shade --report [DIRECTORY]\n"
 		"\n"
 		"Streams this Windows session to one spectre client. With -l, without a\n"
 		"lobby (gdp-spec.md 6.11), the token from -t or SHADE_TOKEN; with -S, as\n"
-		"started by shade.exe, which sends its settings on stdin. --report, run in\n"
+		"started by ghostd.exe, which sends its settings on stdin. --report, run in\n"
 		"the session, writes a support report (default: to the desktop).\n"
 		"\n"
 		"  -l PORT     UDP port to listen on\n"
 		"  -t TOKEN    static token the client must present\n"
-		"  -S          run under shade.exe\n"
+		"  -S          run under ghostd.exe\n"
 		"  -c CERT     PEM certificate (default: a throwaway one, generated)\n"
 		"  -k KEY      PEM private key for -c\n"
 		"  -b MBPS     video bitrate ceiling, Mbit/s (default 80)\n"
@@ -286,7 +286,7 @@ int main(int argc, char **argv) {
 		return shade::run_report_mode(argc >= 3 ? argv[2] : nullptr);
 	}
 	// The clipboard helper (session/files/files_helper.hpp), which
-	// shade-session starts as the session's user: `-F IN OUT [-v]`, the
+	// shade starts as the session's user: `-F IN OUT [-v]`, the
 	// pipe handles it inherited.
 	if (argc >= 4 && strcmp(argv[1], "-F") == 0) {
 		shade::log_init(argc >= 5 && strcmp(argv[4], "-v") == 0 ? shade::LogLevel::Debug : shade::LogLevel::Info);
@@ -376,7 +376,7 @@ int main(int argc, char **argv) {
 		}
 		std::vector<uint8_t> secret(init.session_secret().begin(), init.session_secret().end());
 		verifier = std::make_unique<shade::TokenVerifier>(secret, *rid);
-		SHADE_LOG_INFO("started by shade.exe for session type \"%s\"", init.session_type().c_str());
+		SHADE_LOG_INFO("started by ghostd.exe for session type \"%s\"", init.session_type().c_str());
 	}
 
 	// Per-monitor DPI awareness: capture and input work in physical pixels.
@@ -384,7 +384,7 @@ int main(int argc, char **argv) {
 	timeBeginPeriod(1);
 	SetConsoleCtrlHandler(on_console_ctrl, TRUE);
 	g_viewer_closed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-	// Under the service, in a session ghost-wrds connected; not under `shade
+	// Under the service, in a session ghost-wrds connected; not under `ghostd
 	// serve`, which streams its own session wherever it's connected.
 	if (managed) {
 		std::wstring winstation = winstation_name();
@@ -398,7 +398,7 @@ int main(int argc, char **argv) {
 	if (cert_file.empty()) {
 		wchar_t temp[MAX_PATH];
 		GetTempPathW(MAX_PATH, temp);
-		std::wstring dir = std::wstring(temp) + L"shade-session-" + std::to_wstring(GetCurrentProcessId());
+		std::wstring dir = std::wstring(temp) + L"shade-" + std::to_wstring(GetCurrentProcessId());
 		if (!shade::generate_session_cert(dir, &cert, &error)) {
 			return fail(gdp::ErrorCode::kSessionStartFailed, error);
 		}
@@ -634,7 +634,7 @@ int main(int argc, char **argv) {
 	pipeline.output_size(&w, &h);
 	SHADE_LOG_INFO("listening on UDP port %d, streaming %dx%d at up to %d fps and %d Mbit/s", port, w, h, fps, mbps);
 	SHADE_LOG_INFO("certificate fingerprint %s", cert.sha256.c_str());
-	// `shade-session --report`, run in this session, asks through it.
+	// `shade --report`, run in this session, asks through it.
 	reports.start();
 	if (service) {
 		shade::control::SessionToService msg;
@@ -643,10 +643,10 @@ int main(int argc, char **argv) {
 		service->send(msg);
 		service->watch([](const shade::control::SessionEnd *end) {
 			if (end) {
-				SHADE_LOG_INFO("shade.exe ended the session: %s", end->message().c_str());
+				SHADE_LOG_INFO("ghostd.exe ended the session: %s", end->message().c_str());
 				g_end_code = end->code();
 			} else {
-				SHADE_LOG_INFO("shade.exe closed the channel; ending");
+				SHADE_LOG_INFO("ghostd.exe closed the channel; ending");
 			}
 			g_stop = true;
 		},

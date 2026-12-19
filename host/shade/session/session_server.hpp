@@ -67,7 +67,7 @@ public:
 		// Whether a viewer's DisplayDescriptor.scale (§6.2) is passed on
 		// with its size; off, the session keeps its own.
 		bool client_scale = true;
-		// The highest frame rate a viewer may ask for (shade-session -r).
+		// The highest frame rate a viewer may ask for (shade -r).
 		uint32_t max_refresh_hz = 60;
 		// With "fec" in effect (§9.7, offered only if listed above): parity
 		// that follows the viewer's loss, a fixed share of the video, or none.

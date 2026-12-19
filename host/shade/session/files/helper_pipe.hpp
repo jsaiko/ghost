@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
-// HelperPipe: one end of the channel between shade-session and its
+// HelperPipe: one end of the channel between shade and its
 // clipboard helper (proto/shade_files.proto): frames out on one pipe, in on
 // the other. Sending is any thread's, one frame at a time; receiving
 // belongs to one thread, which blocks.
@@ -22,7 +22,7 @@ public:
 	static constexpr uint32_t kMaxFrame = 64u << 20;
 
 	// Takes both handles. `max_receive`: the largest frame receive() takes.
-	// shade-session holds what the helper sends (requests, a few bytes) far
+	// shade holds what the helper sends (requests, a few bytes) far
 	// below kMaxFrame: the helper runs as the user, and SYSTEM's memory isn't
 	// theirs to fill.
 	HelperPipe(HANDLE in, HANDLE out, uint32_t max_receive = kMaxFrame)

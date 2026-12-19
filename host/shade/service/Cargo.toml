@@ -1,15 +1,15 @@
 [package]
-name = "shade"
+name = "ghostd"
 version = "0.6.68"
 edition = "2021"
 license = "GPL-3.0-only"
-description = "shade.exe: the Windows host's service -- lobby, sign-in, session tokens"
+description = "ghostd.exe: the Windows host's service -- lobby, sign-in, session tokens"
 
-# Its own workspace: shade is independent of the Linux host's (host/Cargo.toml).
+# Its own workspace: the Windows host is independent of the Linux host's (host/Cargo.toml).
 [workspace]
 
 [[bin]]
-name = "shade"
+name = "ghostd"
 path = "src/main.rs"
 
 [dependencies]

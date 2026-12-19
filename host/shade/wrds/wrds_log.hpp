@@ -6,7 +6,7 @@
 // OutputDebugString for a debugger or DebugView.
 //
 // Its own, not shade_common's: this DLL lives in TermService's process,
-// built against the static CRT and nothing else of shade's.
+// built against the static CRT and nothing else of the Windows host's.
 
 #pragma once
 

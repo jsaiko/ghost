@@ -1,15 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! shade.exe: the service of shade, ghost's Windows host. Serves the GDP
+//! ghostd.exe: the service of ghost's Windows host. Serves the GDP
 //! lobby (gdp-spec.md §4): signs users in against Windows' accounts,
-//! starts or finds their session's shade-session, and redirects their
+//! starts or finds their session's shade, and redirects their
 //! client to it with a single-use token.
 //!
-//! `shade install` sets it up as the ghost-shade Windows service, which
+//! `ghostd install` sets it up as the ghostd Windows service, which
 //! starts each user's session agent in their own Windows session.
-//! `shade serve` runs it in a console instead, for development, serving
-//! only the account it runs as. `shade join` joins it to a Veil broker,
+//! `ghostd serve` runs it in a console instead, for development, serving
+//! only the account it runs as. `ghostd join` joins it to a Veil broker,
 //! which it then keeps a channel to (broker.rs).
 
 mod auth;
@@ -46,7 +46,7 @@ use clap::{Args, Parser, Subcommand};
 use quinn::crypto::rustls::QuicServerConfig;
 
 #[derive(Parser)]
-#[command(name = "shade", about = "ghost's Windows host: the GDP lobby and session starter")]
+#[command(name = "ghostd", about = "ghost's Windows host: the GDP lobby and session starter")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -64,14 +64,14 @@ pub struct ServeArgs {
     pub session_port_base: u16,
     #[arg(long, default_value_t = 64)]
     pub session_ports: u16,
-    /// shade-session.exe; default: next to this executable.
+    /// shade.exe; default: next to this executable.
     #[arg(long)]
     pub session_exe: Option<PathBuf>,
     /// Where the host certificate lives; default: %LOCALAPPDATA%\ghost\shade
     /// for `serve`, %ProgramData%\ghost\shade for the service.
     #[arg(long)]
     pub state_dir: Option<PathBuf>,
-    /// Extra arguments for each shade-session, e.g. "-v" or "-b 30".
+    /// Extra arguments for each shade, e.g. "-v" or "-b 30".
     #[arg(long, allow_hyphen_values = true, num_args = 1..)]
     pub session_args: Vec<String>,
 }
@@ -115,7 +115,7 @@ impl ServeArgs {
 enum Command {
     /// Serve the lobby in this console, for the account it runs as only.
     Serve(ServeArgs),
-    /// Install (or update) the ghost-shade service and start it. Needs an
+    /// Install (or update) the ghostd service and start it. Needs an
     /// elevated prompt.
     Install(ServeArgs),
     /// Stop and remove the service, its programs and firewall rules; the
@@ -136,7 +136,7 @@ enum Command {
     /// Start a session for the account this runs as, as the lobby does
     /// after a sign-in, print a token for it, and keep it up for a while.
     /// For testing the session start and tokens without a password: it
-    /// can do nothing running shade-session by hand couldn't.
+    /// can do nothing running shade by hand couldn't.
     SessionTest {
         /// How long to keep the session up.
         #[arg(long, default_value_t = 30)]
@@ -185,7 +185,7 @@ enum WrdsCommand {
     /// Install ghost-wrds.dll and register it with TermService (which
     /// loads it when it next starts). Needs an elevated prompt.
     Install {
-        /// The DLL to install (default: beside shade.exe, or the installed one).
+        /// The DLL to install (default: beside ghostd.exe, or the installed one).
         #[arg(long)]
         dll: Option<PathBuf>,
     },
@@ -210,7 +210,7 @@ pub enum Mode {
     /// In a console, as the developer's account: serves that account only,
     /// starting its session beside this process.
     Console,
-    /// As the ghost-shade service, LocalSystem: serves every account that
+    /// As the ghostd service, LocalSystem: serves every account that
     /// has a Windows session here, starting the agent in it.
     Service,
 }
@@ -262,7 +262,7 @@ fn server_config(cert: &cert::HostCert) -> Result<quinn::ServerConfig> {
 fn session_exe(args: &ServeArgs) -> Result<PathBuf> {
     let exe = match &args.session_exe {
         Some(p) => p.clone(),
-        None => std::env::current_exe()?.with_file_name("shade-session.exe"),
+        None => std::env::current_exe()?.with_file_name("shade.exe"),
     };
     if !exe.exists() {
         bail!("{} not found (--session-exe)", exe.display());
@@ -416,11 +416,11 @@ fn init_console_logging() {
         .init();
 }
 
-/// The service logs to %ProgramData%\ghost\shade\shade.log.
+/// The service logs to %ProgramData%\ghost\shade\ghostd.log.
 fn init_service_logging() -> Result<()> {
     let dir = service::state_dir();
     service::create_private_dir(&dir)?;
-    let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("shade.log"))?;
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("ghostd.log"))?;
     tracing_subscriber::fmt()
         .with_env_filter(log_filter())
         .with_ansi(false)

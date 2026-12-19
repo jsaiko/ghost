@@ -118,7 +118,7 @@ template <class T>
 void Connection::fill_common(T& s, unsigned groups) const
 {
     if (groups & kGroupCredentials) {
-        // Sign in with the credentials shade.exe already checked: no prompt.
+        // Sign in with the credentials ghostd.exe already checked: no prompt.
         s.fInheritAutoLogon = TRUE;
         s.fPromptForPassword = FALSE;
         s.fUsingSavedCreds = FALSE;
@@ -353,7 +353,7 @@ HRESULT Connection::GetInputHandles(HANDLE_PTR* keyboard, HANDLE_PTR* mouse, HAN
     }
     *keyboard = *mouse = *beep = 0;
     // The session's keyboard and mouse (input_devices.hpp), for TermService
-    // to give the session, and their control handles for shade.exe, which
+    // to give the session, and their control handles for ghostd.exe, which
     // sends the viewer's input through them.
     unsigned long session = session_id_.load();
 #ifdef WRDS_NO_INPUT_DEVICES
@@ -427,7 +427,7 @@ HRESULT Connection::SessionArbitrationEnumeration(HANDLE_PTR token, BOOL single_
     (void)session_ids;
     // TermService's own arbitration reconnects a session GDP connected
     // before, but never one RDP or the console did: it signs the user in to
-    // a second session instead, which is why shade.exe offers to log those
+    // a second session instead, which is why ghostd.exe offers to log those
     // out (gdp-spec.md §4.6), as Horizon does. Naming the session here isn't
     // possible: TermService passes no array and *count 0, and answering a
     // count crashes it.
@@ -493,7 +493,7 @@ HRESULT Connection::GetLastInputTime(ULONG64* time)
     // information (qwinsta, quser, WTSQuerySessionInformation's
     // WTSConnectState ...), and fails them all with
     // ERROR_CALL_NOT_IMPLEMENTED without it. A GDP viewer's input reaches
-    // the session through shade-session, not here, so: now, never idle --
+    // the session through shade, not here, so: now, never idle --
     // rather than idle since the connection, which an idle-time limit
     // would disconnect someone at work for.
     if (!time) {
@@ -663,7 +663,7 @@ HRESULT Connection::RedirectMessage(LPCWSTR caption, LPCWSTR message, UINT type,
     trace(L"LogonUI message (type %u): %s: %s", type, caption ? caption : L"", message ? message : L"");
     // An error before the user is signed in ("The requested session access
     // is denied" for someone the WinStation won't take): nobody sees the
-    // session's LogonUI, so pass it to shade.exe, which ends the sign-in
+    // session's LogonUI, so pass it to ghostd.exe, which ends the sign-in
     // with it, and dismiss it, rather than leave it up until TermService
     // gives up 30 seconds later.
     const bool error = (type & MB_ICONMASK) == MB_ICONERROR;

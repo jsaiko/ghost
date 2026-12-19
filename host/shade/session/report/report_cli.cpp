@@ -68,11 +68,11 @@ bool read_text(HANDLE pipe, std::string *out) {
 	return n == 0 || read_exact(pipe, out->data(), n);
 }
 
-// What the running shade-session knows, what its viewer says, and its log.
+// What the running shade knows, what its viewer says, and its log.
 // When none is running in this Windows session, the texts say that instead.
 void ask_running_session(std::string *status, std::string *client, std::string *log) {
 	*client = "not asked\n";
-	*log = "(none: no running shade-session answered)\n";
+	*log = "(none: no running shade answered)\n";
 	DWORD session = 0;
 	ProcessIdToSessionId(GetCurrentProcessId(), &session);
 	std::wstring name = report::pipe_name(session);
@@ -90,7 +90,7 @@ void ask_running_session(std::string *status, std::string *client, std::string *
 	}
 	if (pipe == INVALID_HANDLE_VALUE) {
 		DWORD error = GetLastError();
-		*status = "no running shade-session answered at " + to_utf8(name) + " (" + win_error_text(error) +
+		*status = "no running shade answered at " + to_utf8(name) + " (" + win_error_text(error) +
 			"): is this run inside a session shade streams?\n";
 		return;
 	}
@@ -103,7 +103,7 @@ void ask_running_session(std::string *status, std::string *client, std::string *
 	DWORD written = 0;
 	if (!WriteFile(pipe, report::kRequest, sizeof report::kRequest, &written, nullptr) ||
 		written != sizeof report::kRequest) {
-		*status = "could not send the request to shade-session: " + win_error_text(GetLastError()) + "\n";
+		*status = "could not send the request to shade: " + win_error_text(GetLastError()) + "\n";
 		CloseHandle(pipe);
 		return;
 	}
@@ -113,7 +113,7 @@ void ask_running_session(std::string *status, std::string *client, std::string *
 		*client = c;
 		*log = l;
 	} else {
-		*status = "shade-session's answer was cut short\n";
+		*status = "shade's answer was cut short\n";
 	}
 	CloseHandle(pipe);
 }
@@ -316,7 +316,7 @@ fs::path desktop_directory() {
 } // namespace
 
 int run_report_mode(const char *directory) {
-	// Per-monitor DPI aware, as shade-session is: otherwise Windows reports
+	// Per-monitor DPI aware, as shade is: otherwise Windows reports
 	// a 200% monitor at half its size and 100%.
 	SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 	fs::path out_dir = directory && *directory ? fs::path(from_utf8(directory)) : desktop_directory();
@@ -330,7 +330,7 @@ int run_report_mode(const char *directory) {
 	std::error_code ec;
 	fs::create_directories(staging, ec);
 	if (ec) {
-		fprintf(stderr, "shade-session --report: %s: %s\n", to_utf8(staging.wstring()).c_str(), ec.message().c_str());
+		fprintf(stderr, "shade --report: %s: %s\n", to_utf8(staging.wstring()).c_str(), ec.message().c_str());
 		return 1;
 	}
 	auto add = [&](const wchar_t *file, const std::string &text) {
@@ -342,16 +342,16 @@ int run_report_mode(const char *directory) {
 	ask_running_session(&status, &client, &log);
 	add(L"shade-status.txt", status);
 	add(L"client.txt", client);
-	add(L"shade-session.log", log);
+	add(L"shade.log", log);
 
 	fprintf(stderr, "Collecting settings and system information...\n");
 	add(L"settings.txt", settings_text());
 	add(L"system.txt", system_text());
 	add(L"gpu.txt", gpu_text());
 	add(L"README.txt",
-		"Made by `shade-session --report`, on the host, in this user's account. Nothing was sent anywhere.\n"
-		"shade-session.log is the running session's recent log only.\n"
-		"Not included: shade.exe's log and those of ghost-wrds, ghost-idd and ghost-audio, which cover\n"
+		"Made by `shade --report`, on the host, in this user's account. Nothing was sent anywhere.\n"
+		"shade.log is the running session's recent log only.\n"
+		"Not included: ghostd.exe's log and those of ghost-wrds, ghost-idd and ghost-audio, which cover\n"
 		"every session on the host (an administrator has them, under %ProgramData%\\ghost), other\n"
 		"programs' logs, and anything from the viewer beyond client.txt.\n");
 
@@ -361,7 +361,7 @@ int run_report_mode(const char *directory) {
 		printf("%s\n", to_utf8(archive.wstring()).c_str());
 	} else {
 		// No archive: the directory is the report.
-		fprintf(stderr, "shade-session --report: could not make the zip; the folder is the report\n");
+		fprintf(stderr, "shade --report: could not make the zip; the folder is the report\n");
 		printf("%s\n", to_utf8(staging.wstring()).c_str());
 	}
 	return 0;

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
-// shade.exe <-> shade-session, over the session process's stdin (service to
+// ghostd.exe <-> shade, over the session process's stdin (service to
 // session) and stdout (session to service). Frames as gdp-spec.md §3.1: a
 // u32 LE length, then the message. Never leaves the host.
 //

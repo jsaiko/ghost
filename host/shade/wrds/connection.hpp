@@ -4,10 +4,10 @@
 // One GDP connection as TermService sees it: an IWRdsProtocolConnection
 // that hands over the user's credentials, so TermService signs them in to a
 // new session (or reconnects their disconnected one), and reports what
-// happens to shade.exe over the control pipe.
+// happens to ghostd.exe over the control pipe.
 //
-// There is no wire protocol here: the GDP session itself is shade-session's
-// business, started by shade.exe in the session this connection lands in.
+// There is no wire protocol here: the GDP session itself is shade's
+// business, started by ghostd.exe in the session this connection lands in.
 // Display comes from a remote-session IDD (IWRdsWddmIddProps, ghost-idd)
 // once it exists.
 
@@ -30,7 +30,7 @@ namespace wrds {
 
 class InputDevices;
 
-// What shade.exe asks for: whose session, at what size, from where.
+// What ghostd.exe asks for: whose session, at what size, from where.
 struct ClientRequest {
     std::wstring user;
     std::wstring domain;
@@ -138,7 +138,7 @@ public:
 private:
     ~Connection() override;
 
-    // Logs a line and sends it to shade.exe as a TRACE.
+    // Logs a line and sends it to ghostd.exe as a TRACE.
     void trace(_Printf_format_string_ const wchar_t* fmt, ...);
     // Passes the wanted size to ghost-idd, if its device is loaded.
     void send_size_locked();

@@ -19,10 +19,10 @@
 //   AudioPlayback  DWORD  whether sessions get audio devices: 1 (default), 0
 //   AudioEnumeratorDll SZ the DLL that gives them: ghost-audio.dll
 //   AudioCapture   DWORD  whether they include a microphone: 1 (default), 0;
-//                         read by ghost-audio.dll and shade-session, not
+//                         read by ghost-audio.dll and shade, not
 //                         here
 //   ClientScale    DWORD  whether sessions take the viewer's scale: 1
-//                         (default), 0; read by shade-session, not here
+//                         (default), 0; read by shade, not here
 
 #pragma once
 

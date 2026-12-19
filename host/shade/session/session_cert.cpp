@@ -121,7 +121,7 @@ bool generate_session_cert(const std::wstring &dir, SessionCert *out, std::strin
 	X509_gmtime_adj(X509_getm_notAfter(cert.get()), 30L * 24 * 3600);
 	X509_set_pubkey(cert.get(), key.get());
 	X509_NAME *name = X509_get_subject_name(cert.get());
-	X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char *)"shade-session", -1, -1, 0);
+	X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const unsigned char *)"shade", -1, -1, 0);
 	X509_set_issuer_name(cert.get(), name);
 	if (X509_sign(cert.get(), key.get(), EVP_sha256()) <= 0) {
 		*error = "OpenSSL could not sign the certificate";

@@ -3,7 +3,7 @@
 
 //! Which sessions are running, one per account, and starting new ones.
 //!
-//! A session is a shade-session process started with -S. This service
+//! A session is a shade process started with -S. This service
 //! sends it the session's secret and a port range on its stdin
 //! (proto/shade_control.proto), and it answers with the port it bound and
 //! its certificate's fingerprint, then reports viewers coming and going.
@@ -11,7 +11,7 @@
 //! service stopping) ends the session process.
 //!
 //! Where it runs is launch.rs's business: as the service, in the user's
-//! own Windows session; under `shade serve`, beside this process. As the
+//! own Windows session; under `ghostd serve`, beside this process. As the
 //! service, it has TermService connect that session to GDP through the RDS
 //! protocol provider (wrds.rs) -- a new one, or their disconnected one --
 //! and keeps that connection for as long as the session runs. A session of
@@ -65,7 +65,7 @@ pub struct Session {
     /// Held open for the session's life; closing it asks the process to end.
     stdin: tokio::sync::Mutex<Option<Writer>>,
     killer: Killer,
-    /// The Windows session it runs in (none under `shade serve`).
+    /// The Windows session it runs in (none under `ghostd serve`).
     windows_session: Option<u32>,
     /// When ghost-wrds signed the user in for this session: its connection,
     /// which keeps their Windows session connected. Dropping it disconnects
@@ -165,7 +165,7 @@ const LOG_OUT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Where sessions start.
 pub enum LaunchMode {
-    /// Beside this process, as its user (`shade serve`).
+    /// Beside this process, as its user (`ghostd serve`).
     Child,
     /// In each user's Windows session, as SYSTEM (the service; launch.rs);
     /// their logs go to `log_dir`.
@@ -176,7 +176,7 @@ pub struct Config {
     pub session_exe: PathBuf,
     pub port_base: u16,
     pub port_count: u16,
-    /// Extra arguments for every shade-session (-v, -g, -b ...).
+    /// Extra arguments for every shade (-v, -g, -b ...).
     pub session_args: Vec<String>,
     pub mode: LaunchMode,
 }
@@ -335,7 +335,7 @@ impl Sessions {
 
     /// The account's Windows session under another protocol (the console,
     /// RDP, Horizon), which starting their session logs out. None under
-    /// `shade serve`, which streams its own Windows session as it is.
+    /// `ghostd serve`, which streams its own Windows session as it is.
     pub fn other_protocol_session(&self, account: &Account) -> Option<launch::OtherProtocolSession> {
         match self.config.mode {
             LaunchMode::InSession { .. } => launch::other_protocol_session(account),
@@ -363,7 +363,7 @@ impl Sessions {
         let _held = lock.lock().await;
         if matches!(self.config.mode, LaunchMode::InSession { .. }) {
             if let Some(gone) = log_out_other_protocol(account, log_out_other).await? {
-                // A shade-session still in it (one whose Windows session the
+                // A shade still in it (one whose Windows session the
                 // console or another client took, not yet ended) went with
                 // it: let it be gone before starting another.
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -513,11 +513,11 @@ impl Sessions {
             })),
         };
         let handshake = async {
-            write_frame(&mut stdin, &init).await.map_err(|e| fail(format!("cannot reach shade-session: {e}")))?;
+            write_frame(&mut stdin, &init).await.map_err(|e| fail(format!("cannot reach shade: {e}")))?;
             tokio::time::timeout(START_TIMEOUT, read_frame::<SessionToService, _>(&mut stdout, 64 * 1024))
                 .await
-                .map_err(|_| fail("shade-session did not start in time".into()))?
-                .map_err(|e| fail(format!("shade-session ended while starting ({e:?})")))
+                .map_err(|_| fail("shade did not start in time".into()))?
+                .map_err(|e| fail(format!("shade ended while starting ({e:?})")))
         };
         let first = match handshake.await {
             Ok(f) => f,
@@ -534,12 +534,12 @@ impl Sessions {
             }
             _ => {
                 killer.kill();
-                return Err(fail("shade-session answered with something other than ready".into()));
+                return Err(fail("shade answered with something other than ready".into()));
             }
         };
         let Ok(port) = u16::try_from(ready.port) else {
             killer.kill();
-            return Err(fail("shade-session reported a bad port".into()));
+            return Err(fail("shade reported a bad port".into()));
         };
 
         let now = now_unix();
@@ -631,7 +631,7 @@ impl Sessions {
                     }
                     Ok(SessionToService { msg: Some(session_to_service::Msg::Resize(r)) }) => {
                         // Only a Windows session ghost-wrds connected can be
-                        // resized: `shade serve`'s own is its own size.
+                        // resized: `ghostd serve`'s own is its own size.
                         match s.windows_connection.lock().unwrap().as_ref() {
                             Some(held) => {
                                 tracing::info!(
@@ -675,9 +675,9 @@ impl Sessions {
                         Ok(()) => tracing::info!("session {}: logged off Windows session {id}", s.id),
                         Err(e) => tracing::warn!("session {}: {e:#}", s.id),
                     },
-                    // Under `shade serve` it runs in this process's own
+                    // Under `ghostd serve` it runs in this process's own
                     // Windows session, which isn't the viewer's to end.
-                    None => tracing::info!("session {}: not logging off under shade serve", s.id),
+                    None => tracing::info!("session {}: not logging off under ghostd serve", s.id),
                 }
             }
             s.alive.store(false, Ordering::SeqCst);

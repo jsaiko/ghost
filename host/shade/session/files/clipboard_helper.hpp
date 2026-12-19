@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
-// The clipboard helper (files_helper.hpp), as shade-session runs it: this
-// same program started again as the session's user (`shade-session -F`),
+// The clipboard helper (files_helper.hpp), as shade runs it: this
+// same program started again as the session's user (`shade -F`),
 // which does all clipboard work. It watches the clipboard and tells this
 // process what each copy holds (on_clipboard), puts the viewer's text on it
 // (set_text), and puts the viewer's copied files on it (ClientFiles, which

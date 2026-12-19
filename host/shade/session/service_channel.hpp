@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
-// shade-session's end of its channel to shade.exe (proto/shade_control.proto):
+// shade's end of its channel to ghostd.exe (proto/shade_control.proto):
 // frames in on stdin, frames out on stdout. Used under -S, when the service
 // started this process; logs stay on stderr.
 #pragma once

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! gdp-spec.md §3.1 frames: a u32 LE length, then one protobuf message.
-//! Used on the lobby stream and on the pipes to shade-session.
+//! Used on the lobby stream and on the pipes to shade.
 
 use prost::Message;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};

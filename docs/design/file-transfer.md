@@ -267,7 +267,7 @@ gnome-remote-desktop, FreeRDP) and RustDesk's.
   bookmark and a KDE Places entry (`file_bookmarks.*`), removed with the
   share and, after a crash, at the next start.
 
-## shade
+## Windows host
 
 The Windows host does the same with code of its own
 (`host/shade/session/files/`, host/shade/README.md): the receiver and
@@ -275,7 +275,7 @@ sender follow wraith's rules (a hidden temporary file renamed into place
 without replacing, `FileWindow`, the kept lists), and the client's copies
 go on the session's clipboard as Explorer's virtual files, as spectre's
 Windows clipboard offers the host's. Two things differ, both because
-shade-session runs as SYSTEM:
+shade runs as SYSTEM:
 
 - Every file operation impersonates the user signed in to the session
   (`WTSQueryUserToken`), so a viewer reads only what that user could --
@@ -283,9 +283,9 @@ shade-session runs as SYSTEM:
   theirs.
 - Explorer reads virtual files by calling into the clipboard's object
   over COM, which must not be a SYSTEM process's. The offer lives in a
-  clipboard helper, shade-session started again as the user
-  (`shade-session -F`), which reads through shade-session over a pipe
-  (`proto/shade_files.proto`); shade-session turns each read into a
+  clipboard helper, shade started again as the user
+  (`shade -F`), which reads through shade over a pipe
+  (`proto/shade_files.proto`); shade turns each read into a
   `FileFetch` (`ClientFileReads`, spectre's `HostFileReads` with the
   host's request and answer).
 

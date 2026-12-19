@@ -10,7 +10,7 @@ namespace shade {
 
 // The rate of the path's slowest hop, from how spectre saw large frames
 // arrive (StreamStats.trains, gdp-spec.md §7.5). A frame's
-// datagrams leave shade-session faster than any hop slower than the pacing rate
+// datagrams leave shade faster than any hop slower than the pacing rate
 // can carry, so that hop spreads them out and their arrival span measures
 // it. A frame that arrived no slower than it was paced only shows the
 // path carries at least that much; the median of the recent samples then

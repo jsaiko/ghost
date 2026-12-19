@@ -3,7 +3,7 @@
 
 // ghost-wrds against a stand-in for TermService: a listener callback that
 // makes the calls TermService makes on a connection, in its order, while
-// this test plays shade.exe on the control pipe. Built with a pipe name and
+// this test plays ghostd.exe on the control pipe. Built with a pipe name and
 // ACL of its own (CMakeLists.txt), so it runs unelevated beside a real one.
 
 #include <windows.h>
@@ -473,7 +473,7 @@ public:
         WCHAR domain[] = L"DOM";
         CHECK(conn->LogonNotify(0, user, domain, &session, nullptr) == S_OK);
 
-        // shade.exe disconnects; TermService finishes the connection.
+        // ghostd.exe disconnects; TermService finishes the connection.
         CHECK(WaitForSingleObject(cb->broken, 10000) == WAIT_OBJECT_0);
         CHECK(conn->PreDisconnect(0) == S_OK);
         CHECK(conn->DisconnectNotify() == S_OK);
@@ -633,7 +633,7 @@ int main()
     CHECK(callback->accepted_hres == 0);
     callback->reject_display = false;
 
-    // A refused connection: shade.exe hears why before the pipe closes,
+    // A refused connection: ghostd.exe hears why before the pipe closes,
     // however late it reads.
     callback->refuse = true;
     pipe = open_pipe();
