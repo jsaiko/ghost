@@ -309,10 +309,17 @@ void SessionServer::accept_viewer(Pending *p, const gs::SessionHello &hello, con
 	if (!gdp::has_capability(caps, gdp::kCapabilityFile) || !gdp::has_capability(caps, gdp::kCapabilityClipboard)) {
 		caps.erase(std::remove(caps.begin(), caps.end(), std::string(gdp::kCapabilityFileClipboard)), caps.end());
 	}
+	// file-share builds on file, and needs somewhere to show the folders
+	// (drives/drives.hpp), which may come and go.
+	if (!gdp::has_capability(caps, gdp::kCapabilityFile) ||
+		!(hooks_.file_share_available && hooks_.file_share_available())) {
+		caps.erase(std::remove(caps.begin(), caps.end(), std::string(gdp::kCapabilityFileShare)), caps.end());
+	}
 	v->bt709 = gdp::has_capability(caps, gdp::kCapabilityColor);
 	v->clipboard = gdp::has_capability(caps, gdp::kCapabilityClipboard);
 	v->file = gdp::has_capability(caps, gdp::kCapabilityFile);
 	v->file_clipboard = gdp::has_capability(caps, gdp::kCapabilityFileClipboard);
+	v->file_share = gdp::has_capability(caps, gdp::kCapabilityFileShare);
 	v->microphone = config_.microphone && gdp::has_capability(caps, gdp::kCapabilityMicrophone);
 	v->refine = gdp::has_capability(caps, gdp::kCapabilityRefine);
 
@@ -437,6 +444,8 @@ void SessionServer::accept_viewer(Pending *p, const gs::SessionHello &hello, con
 		terms.clipboard = v->clipboard;
 		terms.file = v->file;
 		terms.file_clipboard = v->file_clipboard;
+		terms.file_share = v->file_share;
+		terms.client_name = v->client_name;
 		hooks_.viewer_attached(terms);
 	}
 	// §6.2: the first display entry asks for a size, as a ResolutionChange.
@@ -548,6 +557,11 @@ void SessionServer::on_control(const gs::ControlEnvelope &env) {
 		// §7.12: the viewer's copied files, only with file-clipboard.
 		if (viewer_->file_clipboard && hooks_.file_list_received) {
 			hooks_.file_list_received(env.file_list());
+		}
+	} else if (env.has_file_share()) {
+		// §7.12: a folder the viewer shares, only with file-share.
+		if (viewer_->file_share && hooks_.file_share_received) {
+			hooks_.file_share_received(env.file_share());
 		}
 	}
 	// Anything else is ignored (§7.1).
@@ -976,7 +990,7 @@ void SessionServer::send_file_list(const gs::FileList &list) {
 }
 
 void SessionServer::send_file_fetch(const gs::FileFetch &fetch) {
-	if (!active() || viewer_->closed || !viewer_->file_clipboard) {
+	if (!active() || viewer_->closed || !(viewer_->file_clipboard || viewer_->file_share)) {
 		return;
 	}
 	gs::ControlEnvelope env;

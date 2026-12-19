@@ -101,8 +101,10 @@ void ServiceChannel::send(const control::SessionToService &msg) {
 }
 
 void ServiceChannel::watch(std::function<void(const control::SessionEnd *end)> on_end,
-	std::function<void(const control::SessionInput &input)> on_input) {
-	watcher_ = std::thread([this, on_end = std::move(on_end), on_input = std::move(on_input)] {
+	std::function<void(const control::SessionInput &input)> on_input,
+	std::function<void(const control::SessionChannel &channel)> on_channel) {
+	watcher_ = std::thread([this, on_end = std::move(on_end), on_input = std::move(on_input),
+							   on_channel = std::move(on_channel)] {
 		control::ServiceToSession msg;
 		std::string error;
 		while (read_frame(&msg, &error)) {
@@ -112,6 +114,9 @@ void ServiceChannel::watch(std::function<void(const control::SessionEnd *end)> o
 			}
 			if (msg.has_input()) {
 				on_input(msg.input());
+			}
+			if (msg.has_channel()) {
+				on_channel(msg.channel());
 			}
 		}
 		// The service went away (or broke the protocol, which ends us too).

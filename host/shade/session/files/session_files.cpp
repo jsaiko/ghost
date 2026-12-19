@@ -7,7 +7,7 @@
 
 namespace shade {
 
-SessionFiles::SessionFiles(SessionServer *server, SessionUser *user, ClipboardHelper *helper,
+SessionFiles::SessionFiles(SessionServer *server, SessionUser *user, ClipboardHelper *helper, Drives *drives,
 	const SessionServer::ViewerTerms &terms, const std::vector<std::string> &copied)
 	: server_(server), tree_(terms.file_clipboard) {
 	auto user_token = [user] { return user->token(); };
@@ -31,14 +31,37 @@ SessionFiles::SessionFiles(SessionServer *server, SessionUser *user, ClipboardHe
 			};
 		}
 	}
-	// The viewer's copies pasted here.
-	if (tree_) {
-		client_files_ = std::make_unique<ClientFiles>(helper,
-			[server](const gdp::session::FileFetch &fetch) { server->send_file_fetch(fetch); });
+	// What the viewer's copies pasted here and its shared folders read: one
+	// set of fetches, answered by fetch id.
+	if (tree_ || terms.file_share) {
+		reads_ = std::make_shared<ClientFileReads>(
+			[server](uint64_t id, const ClientFileReads::Target &target, uint64_t offset, bool listing) {
+				gdp::session::FileFetch fetch;
+				fetch.set_fetch_id(id);
+				if (target.share_id) {
+					fetch.set_share_id(target.share_id);
+					fetch.set_path(target.path);
+				} else {
+					fetch.set_list_id(target.list_id);
+					fetch.set_index(target.index);
+				}
+				fetch.set_offset(offset);
+				fetch.set_listing(listing);
+				server->send_file_fetch(fetch);
+			});
 		receiver_->on_answer = [this](std::unique_ptr<gdp::Stream> stream, const gdp::session::FileAnswer &answer,
 								   std::vector<uint8_t> first) {
-			client_files_->answer(std::move(stream), answer, std::move(first));
+			reads_->answer(answer.fetch_id(), std::move(stream), std::move(first));
 		};
+	}
+	// The viewer's copies pasted here.
+	if (tree_) {
+		client_files_ = std::make_unique<ClientFiles>(helper, reads_);
+	}
+	// Its shared folders, as drives.
+	if (terms.file_share && drives) {
+		drives_ = drives;
+		drives_->set_reads(reads_);
 	}
 	if (!copied.empty()) {
 		copied_files_changed(copied);
@@ -46,9 +69,16 @@ SessionFiles::SessionFiles(SessionServer *server, SessionUser *user, ClipboardHe
 }
 
 SessionFiles::~SessionFiles() {
-	// The client's copy off the clipboard, and the helper's reads failed,
-	// before the transfers whose answers they may still be waiting for go.
+	// The client's copy off the clipboard, and the helper's and the drives'
+	// reads failed (one waiting returns at once), before the transfers whose
+	// answers they may still be waiting for go.
 	client_files_.reset();
+	if (drives_) {
+		drives_->set_reads(nullptr);
+	}
+	if (reads_) {
+		reads_->close();
+	}
 	sender_.reset();
 	receiver_.reset();
 }
@@ -82,8 +112,8 @@ void SessionFiles::poll() {
 	if (sender_) {
 		sender_->poll();
 	}
-	if (client_files_) {
-		client_files_->poll();
+	if (reads_) {
+		reads_->dispatch();
 	}
 	if (close_code_) {
 		uint64_t code = close_code_;

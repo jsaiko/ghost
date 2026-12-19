@@ -4,6 +4,7 @@
 #include "connection.hpp"
 
 #include <wtsdefs.h>
+#include <sddl.h>
 
 #include <atomic>
 #include <cstdarg>
@@ -95,6 +96,9 @@ Connection::Connection(std::shared_ptr<PipeLink> link, ClientRequest request)
 Connection::~Connection()
 {
     WRDS_LOG(L"connection %u: released", id_);
+    for (HANDLE h : channel_ends_) {
+        CloseHandle(h);
+    }
     if (idd_driver_) {
         CloseHandle(idd_driver_);
     }
@@ -165,9 +169,11 @@ void Connection::fill_common(T& s, unsigned groups) const
     }
 
     if (groups & kGroupRedirection) {
-        // No RDP device redirection: GDP carries what it supports itself.
+        // No RDP device redirection, GDP carrying what it supports itself,
+        // but drives: the viewer's shared folders reach the session
+        // through Windows' own drive redirection (CreateVirtualChannel).
         s.fDisableCpm = TRUE;
-        s.fDisableCdm = TRUE;
+        s.fDisableCdm = !config::drive_redirection();
         s.fDisableCcm = TRUE;
         s.fDisableLPT = TRUE;
         s.fDisableClip = TRUE;
@@ -512,13 +518,84 @@ HRESULT Connection::SetErrorInfo(ULONG error)
     return S_OK;
 }
 
+namespace {
+
+// A connected pipe pair for one virtual channel: `server`, for TermService,
+// and `client`, shade's, both overlapped, one message a PDU unless
+// ChannelByteMode. Unnamed in effect: a random name, one instance, and
+// connected before this returns, so nobody else can open it.
+bool make_channel_pipe(unsigned connection, HANDLE& server, HANDLE& client, std::wstring& error)
+{
+    server = client = INVALID_HANDLE_VALUE;
+    LARGE_INTEGER counter;
+    QueryPerformanceCounter(&counter);
+    wchar_t name[128];
+    swprintf_s(name, L"\\\\.\\pipe\\ghost-wrds-channel-%lu-%u-%llx", GetCurrentProcessId(), connection,
+               static_cast<unsigned long long>(counter.QuadPart));
+    const bool bytes = config::channel_byte_mode();
+    const DWORD mode = bytes ? (PIPE_TYPE_BYTE | PIPE_READMODE_BYTE) : (PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE);
+    // This process's own account, and SYSTEM, which duplicates shade's end.
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)(A;;GA;;;OW)", SDDL_REVISION_1, &sd,
+                                                              nullptr)) {
+        error = L"cannot build the channel pipe's security descriptor";
+        return false;
+    }
+    SECURITY_ATTRIBUTES sa{sizeof sa, sd, FALSE};
+    server = CreateNamedPipeW(name,
+                              PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                              mode | PIPE_REJECT_REMOTE_CLIENTS, 1, 64 * 1024, 64 * 1024, 0, &sa);
+    DWORD create_error = GetLastError();
+    LocalFree(sd);
+    if (server == INVALID_HANDLE_VALUE) {
+        error = L"CreateNamedPipe failed: " + std::to_wstring(create_error);
+        return false;
+    }
+    client = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    if (client == INVALID_HANDLE_VALUE) {
+        error = L"opening the channel pipe failed: " + std::to_wstring(GetLastError());
+        CloseHandle(server);
+        server = INVALID_HANDLE_VALUE;
+        return false;
+    }
+    DWORD read_mode = bytes ? PIPE_READMODE_BYTE : PIPE_READMODE_MESSAGE;
+    SetNamedPipeHandleState(client, &read_mode, nullptr, nullptr);
+    return true;
+}
+
+}  // namespace
+
 HRESULT Connection::CreateVirtualChannel(CHAR* endpoint, BOOL is_static, ULONG priority, ULONG_PTR* channel)
 {
-    trace(L"CreateVirtualChannel(%S, static %d, priority %lu): not implemented", endpoint ? endpoint : "", is_static,
-          priority);
-    if (channel) {
-        *channel = 0;
+    if (!channel) {
+        return E_POINTER;
     }
+    *channel = 0;
+    const char* name = endpoint ? endpoint : "";
+    // Drive redirection: Windows' own RDPDR server (UmRdpService and
+    // rdpdr.sys) on one end, shade, which plays the RDP client's part
+    // with the viewer's shared folders, on the other.
+    if (is_static && _stricmp(name, "RDPDR") == 0 && config::drive_redirection()) {
+        HANDLE server = INVALID_HANDLE_VALUE;
+        HANDLE client = INVALID_HANDLE_VALUE;
+        std::wstring error;
+        if (!make_channel_pipe(id_, server, client, error)) {
+            trace(L"CreateVirtualChannel(%S): %s", name, error.c_str());
+            return E_FAIL;
+        }
+        {
+            std::lock_guard<std::mutex> lock(channel_mutex_);
+            channel_ends_.push_back(client);
+        }
+        FrameWriter f(kVirtualChannel);
+        f.str(L"RDPDR");
+        f.u32(HandleToULong(client));
+        link_->send(f);
+        trace(L"CreateVirtualChannel(%S, static %d, priority %lu): a pipe for shade", name, is_static, priority);
+        *channel = reinterpret_cast<ULONG_PTR>(server);
+        return S_OK;
+    }
+    trace(L"CreateVirtualChannel(%S, static %d, priority %lu): not implemented", name, is_static, priority);
     return E_NOTIMPL;
 }
 

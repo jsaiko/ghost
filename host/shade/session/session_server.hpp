@@ -37,6 +37,7 @@ class ControlEnvelope;
 class DisplayDescriptor;
 class FileFetch;
 class FileList;
+class FileShare;
 class InputEnvelope;
 class SessionHello;
 class StatsReport;
@@ -86,6 +87,8 @@ public:
 		bool clipboard = false;      // "clipboard" in effect
 		bool file = false;           // "file" in effect: its streams come to stream_opened
 		bool file_clipboard = false; // "file-clipboard" in effect (with "file" and "clipboard")
+		bool file_share = false;     // "file-share" in effect (with "file")
+		std::string client_name;     // SessionHello.client_name, untrusted; may be empty
 	};
 
 	// What the session does with a viewer: the video pipeline and input.
@@ -138,6 +141,11 @@ public:
 		std::function<void(std::unique_ptr<gdp::Stream>)> stream_opened;
 		// With "file-clipboard" in effect: the viewer's copied files.
 		std::function<void(const gdp::session::FileList &)> file_list_received;
+		// Whether "file-share" may be offered to a viewer now: something can
+		// show its shared folders. Unset, it isn't.
+		std::function<bool()> file_share_available;
+		// With "file-share" in effect: a folder the viewer shares, or takes back.
+		std::function<void(const gdp::session::FileShare &)> file_share_received;
 		// The encoder's bitrate as rate control moves it (§7.5): set once as
 		// a viewer is accepted, before viewer_attached, and on each change.
 		// The target less what FEC's parity takes.
@@ -293,6 +301,7 @@ private:
 		bool microphone = false;
 		bool file = false;
 		bool file_clipboard = false;
+		bool file_share = false;
 		// For status_text(): what it negotiated.
 		std::string codec;
 		std::string capabilities;

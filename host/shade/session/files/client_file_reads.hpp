@@ -31,16 +31,20 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace shade {
 
 class ClientFileReads {
 public:
-	// An entry of one of the client's lists.
+	// An entry of one of the client's lists, or (file-share) with a
+	// share_id, a path in one of its shared folders.
 	struct Target {
 		uint64_t list_id = 0;
 		uint32_t index = 0;
+		uint64_t share_id = 0;
+		std::string path; // '/'-separated; "" the shared folder itself
 	};
 
 	struct Shared;

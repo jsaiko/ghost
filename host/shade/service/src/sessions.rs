@@ -38,7 +38,7 @@ use crate::auth::Account;
 use crate::framing::{read_frame, write_frame};
 use crate::launch::{self, Killer, Writer};
 use crate::proto::control::{
-    service_to_session, session_to_service, ServiceToSession, SessionEnd, SessionInit, SessionInput,
+    service_to_session, session_to_service, ServiceToSession, SessionChannel, SessionEnd, SessionInit, SessionInput,
     SessionToService,
 };
 use crate::wrds;
@@ -106,6 +106,46 @@ impl Session {
             }
         };
         let msg = ServiceToSession { msg: Some(service_to_session::Msg::Input(input)) };
+        if let Some(stdin) = self.stdin.lock().await.as_mut() {
+            let _ = write_frame(stdin, &msg).await;
+        }
+    }
+
+    /// Hands the session process each RDPDR channel ghost-wrds reports on
+    /// `rdpdr` (wrds::Link::rdpdr), the one open now first: shade plays the
+    /// RDP client's part in Windows' drive redirection, which shows the
+    /// viewer's shared folders. Until the Link goes.
+    fn follow_channels(self: &Arc<Self>, mut rdpdr: tokio::sync::watch::Receiver<Option<u32>>) {
+        let session = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let handle = *rdpdr.borrow_and_update();
+                let Some(s) = session.upgrade() else { return };
+                if let Some(handle) = handle {
+                    s.pass_channel("RDPDR", handle).await;
+                }
+                drop(s);
+                if rdpdr.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    async fn pass_channel(&self, name: &str, handle: u32) {
+        let Some(target) = &self.handle_target else {
+            return;
+        };
+        let adopted = match wrds::termservice_pid().and_then(|pid| target.adopt(pid, handle)) {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!("session {}: cannot pass it channel {name}: {e:#}", self.id);
+                return;
+            }
+        };
+        tracing::info!("session {}: passing it channel {name}", self.id);
+        let channel = SessionChannel { name: name.to_string(), handle: adopted };
+        let msg = ServiceToSession { msg: Some(service_to_session::Msg::Channel(channel)) };
         if let Some(stdin) = self.stdin.lock().await.as_mut() {
             let _ = write_frame(stdin, &msg).await;
         }
@@ -398,6 +438,7 @@ impl Sessions {
                             code: SESSION_START_FAILED,
                             message: format!("{e:#}"),
                         })?;
+                    let rdpdr = link.rdpdr();
                     let held = link.hold(format!("Windows session {reconnected} for {}", account.name));
                     if reconnected != windows_session {
                         // Signed in somewhere else: this session's process
@@ -414,6 +455,7 @@ impl Sessions {
                     // The new connection's devices: the old ones went with
                     // the old connection.
                     s.pass_input_devices(devices).await;
+                    s.follow_channels(rdpdr);
                 }
             }
             return Ok(s);
@@ -440,6 +482,8 @@ impl Sessions {
         let mut signing_in = None;
         // Its keyboard and mouse, when ghost-wrds made them.
         let mut devices = wrds::InputDevices::default();
+        // Its RDPDR channel, when ghost-wrds opens one.
+        let mut rdpdr = None;
         let spawned = match &self.config.mode {
             LaunchMode::Child => launch::spawn_child(exe, args).map_err(|e| fail(e.to_string()))?,
             LaunchMode::InSession { log_dir } => {
@@ -466,6 +510,7 @@ impl Sessions {
                     // they're signed in to is worth starting in.
                     let (link, windows_session, made) =
                         sign_in(account, &request).await.map_err(|e| fail(format!("{e:#}")))?;
+                    rdpdr = Some(link.rdpdr());
                     windows_connection = Some(link.hold(label(windows_session)));
                     devices = made;
                     windows_session
@@ -478,6 +523,7 @@ impl Sessions {
                     let begun = wrds::begin_sign_in(&request).await.map_err(|e| fail(format!("{e:#}")))?;
                     let windows_session = begun.session_id;
                     devices = begun.devices;
+                    rdpdr = Some(begun.link.rdpdr());
                     windows_connection = Some(if begun.signed_in {
                         begun.link.hold(label(windows_session))
                     } else {
@@ -584,6 +630,9 @@ impl Sessions {
         );
 
         session.pass_input_devices(devices).await;
+        if let Some(rdpdr) = rdpdr {
+            session.follow_channels(rdpdr);
+        }
 
         // Started at Windows's sign-in screen: end the session if Windows
         // doesn't sign the user in to it after all.

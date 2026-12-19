@@ -486,11 +486,20 @@ int main(int argc, char **argv) {
 	// (files/user_token.hpp): what the viewer sends goes to their Downloads,
 	// what they copy in Explorer goes to the viewer, and with the clipboard,
 	// the viewer's own copies can be pasted here.
+	// The viewer's shared folders are drives, \\tsclient\<name>, through
+	// Windows' drive redirection (drives/drives.hpp), once ghostd.exe passes
+	// the channel ghost-wrds opened for it: "file-share" is offered to the
+	// viewers that come while it is open. Declared before `files`, which
+	// reads for it, to outlive it.
+	shade::Drives drives;
+	std::mutex channel_mutex;
+	HANDLE pending_channel = nullptr; // from the service's thread, under channel_mutex
 	std::unique_ptr<shade::SessionFiles> files;
 	shade::SessionServer *server_ptr = nullptr;
 	if (file_transfer_enabled()) {
 		sc.capabilities.push_back(gdp::kCapabilityFile);
 		sc.capabilities.push_back(gdp::kCapabilityFileClipboard);
+		sc.capabilities.push_back(gdp::kCapabilityFileShare);
 	} else {
 		SHADE_LOG_INFO("no file transfer: FileTransfer is 0");
 	}
@@ -515,13 +524,17 @@ int main(int argc, char **argv) {
 			clipboard_helper.want();
 		}
 		if (terms.file) {
-			files = std::make_unique<shade::SessionFiles>(server_ptr, &session_user, &clipboard_helper, terms,
-				clipboard.current_files());
+			files = std::make_unique<shade::SessionFiles>(server_ptr, &session_user, &clipboard_helper, &drives,
+				terms, clipboard.current_files());
+		}
+		if (terms.file_share) {
+			drives.viewer_attached(terms.client_name);
 		}
 		report_viewer(true);
 	};
 	hooks.viewer_detached = [&] {
 		files.reset();
+		drives.viewer_left();
 		pipeline.set_active(false);
 		audio.set_encoding(false);
 		injector.release_all();
@@ -576,6 +589,8 @@ int main(int argc, char **argv) {
 			files->client_list(list);
 		}
 	};
+	hooks.file_share_available = [&] { return drives.available(); };
+	hooks.file_share_received = [&](const gdp::session::FileShare &share) { drives.share(share); };
 	hooks.microphone_reset = [&] { microphone.reset(); };
 	hooks.microphone_packet = [&](uint16_t seq, const uint8_t *data, size_t len) {
 		microphone.on_packet(seq, data, len);
@@ -652,6 +667,19 @@ int main(int argc, char **argv) {
 		},
 		[&injector](const shade::control::SessionInput &input) {
 			injector.set_devices((HANDLE)(uintptr_t)input.keyboard(), (HANDLE)(uintptr_t)input.mouse());
+		},
+		[&](const shade::control::SessionChannel &channel) {
+			HANDLE h = (HANDLE)(uintptr_t)channel.handle();
+			if (channel.name() != "RDPDR" || !h) {
+				CloseHandle(h);
+				return;
+			}
+			// For the session's thread, which owns the drives.
+			std::lock_guard<std::mutex> lock(channel_mutex);
+			if (pending_channel) {
+				CloseHandle(pending_channel);
+			}
+			pending_channel = h;
 		});
 	} else {
 		fprintf(stderr, "\nconnect with:\n  spectre -h %s -p %d -P %s -t <token>\n\n", sc.host_name.c_str(), port,
@@ -686,6 +714,13 @@ int main(int argc, char **argv) {
 		}
 		if (files) {
 			files->poll();
+		}
+		{
+			std::lock_guard<std::mutex> lock(channel_mutex);
+			if (pending_channel) {
+				drives.set_channel(pending_channel);
+				pending_channel = nullptr;
+			}
 		}
 		shade::AudioPipeline::Packet packet;
 		while (audio.pop(&packet)) {

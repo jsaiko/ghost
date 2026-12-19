@@ -173,6 +173,16 @@ Windows hides its pointer. Only TermService may open the devices, so
 this needs no driver of ours. `InputHandles` is what `GetInputHandles`
 answers if they can't be made.
 
+Each session also gets Windows' own drive redirection, which shows the
+viewer's shared folders as `\\tsclient\<name>` (below). UmRdpService,
+the server side of RDP's device redirection, opens the static channel
+`RDPDR` through `CreateVirtualChannel`; ghost-wrds answers with one end
+of a message-mode pipe, one PDU a message, and passes the other end to
+ghostd.exe (`VIRTUAL_CHANNEL`), which copies it into shade, the RDP
+client's side. `DriveRedirection` = 0 turns it off (and drive mapping
+with it, `fDisableCdm`); `ChannelByteMode` = 1 makes the pipe a byte
+stream, for experiments.
+
 ## ghost-idd
 
 The display of the sessions ghost-wrds creates: a UMDF indirect display
@@ -265,6 +275,23 @@ is listed for the next; it is started again if it dies, and tied to
 shade by a job object. `FileTransfer` =
 0 under `HKLM\SOFTWARE\ghost\wrds` turns file transfer off for sessions
 started afterwards.
+
+The viewer's shared folders (`file-share`, spectre `-F`) are drives,
+`\\tsclient\<name>` and "<name> on <viewer>" under This PC, through
+Windows' drive redirection (`session/drives/`): Windows has no FUSE, but
+an RDP session already shows its client's drives that way, served by
+UmRdpService and rdpdr.sys, and shade plays the RDP client's part
+([MS-RDPEFS], `rdpdr_client.hpp`) on the channel ghost-wrds opens for
+it. Each shared folder is announced as a drive once the user is signed
+in, and each request rdpdr.sys passes on is answered from the viewer by
+`FileFetch` by `share_id` and path: names matched without regard to
+case, listings kept 5 s, a file read on in order and asked again where a
+read seeks to. The drives are read-only, as a share is: an open that
+would write is refused as on a write-protected volume. They go when the
+viewer does. The first viewer that shares names the drives for the
+channel's life (RDPDR names its client once). `file-share` is offered
+only while the channel is open: not under `ghostd serve`, or with
+`DriveRedirection` = 0.
 
 Not yet: encoding from the swap chain here instead of capturing it again.
 
@@ -425,9 +452,9 @@ What it does now:
   ghost-idd's, ghost-audio's) stay with an administrator.
 
 Not yet: hardware encoders (NVENC, AMF, QSV), frame rates above 60 Hz
-(they need ghost-idd modes at them, and an encoder that keeps up), the
-viewer's shared folders (`file-share`: Windows has no FUSE to mount them
-in), a notification when files arrive, and the device redirections.
+(they need ghost-idd modes at them, and an encoder that keeps up), a
+notification when files arrive, and the device redirections other than
+drives.
 
 ## Building
 

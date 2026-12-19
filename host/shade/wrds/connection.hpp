@@ -167,6 +167,11 @@ private:
     uint32_t want_height_ = 0;
     uint32_t want_refresh_ = 0;
     uint32_t want_scale_ = 0;
+    // shade's ends of the virtual channels TermService opened
+    // (CreateVirtualChannel), kept until the connection goes: ghostd.exe
+    // duplicates them by value, which must not name something else by then.
+    std::mutex channel_mutex_;
+    std::vector<HANDLE> channel_ends_;
     // Whether WTS_QUERY_AUDIOENUM_DLL's answer has been logged.
     std::atomic<bool> audio_enum_told_{false};
 };

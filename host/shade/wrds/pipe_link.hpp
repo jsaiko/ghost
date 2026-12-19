@@ -40,6 +40,12 @@
 //                      sends input through them (input_devices.hpp); 0 when
 //                      the session has none. Sent from GetInputHandles,
 //                      right after SESSION_ID.
+//     108 VIRTUAL_CHANNEL name (string), handle (u32): TermService opened
+//                      the session's static virtual channel `name`
+//                      (RDPDR), and this is shade's end of it, a
+//                      message-mode pipe handle in TermService's process,
+//                      for ghostd.exe to duplicate into shade. Valid
+//                      until the connection closes.
 
 #pragma once
 
@@ -75,6 +81,7 @@ enum MsgType : uint8_t {
     kDisconnected = 105,
     kClosed = 106,
     kInputDevices = 107,
+    kVirtualChannel = 108,
 };
 
 // Builds one frame.

@@ -85,6 +85,10 @@ add_executable(shade
   session/capture/cursor_convert.cpp
   session/capture/dxgi_duplication.cpp
   session/clipboard/user_clipboard.cpp
+  session/drives/drives.cpp
+  session/drives/rdpdr_channel.cpp
+  session/drives/rdpdr_client.cpp
+  session/drives/share_fs.cpp
   session/capture/gdi_capture.cpp
   session/encode/color_convert.cpp
   session/encode/x264_encoder.cpp
@@ -139,6 +143,12 @@ endforeach()
 add_executable(shade_client_file_tree_test tests/client_file_tree_test.cpp session/files/client_file_tree.cpp)
 target_link_libraries(shade_client_file_tree_test PRIVATE shade_common gdp)
 add_test(NAME shade_client_file_tree_test COMMAND shade_client_file_tree_test)
+
+# Windows' drive redirection's client side (session/drives/rdpdr_client.*),
+# against a shared folder in memory.
+add_executable(shade_rdpdr_client_test tests/rdpdr_client_test.cpp session/drives/rdpdr_client.cpp)
+target_link_libraries(shade_rdpdr_client_test PRIVATE shade_common gdp)
+add_test(NAME shade_rdpdr_client_test COMMAND shade_rdpdr_client_test)
 
 # ghost-wrds.dll, the RDS protocol provider (wrds/dllmain.cpp). It loads
 # into TermService's svchost, so it takes nothing from shade_common or

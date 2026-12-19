@@ -8,27 +8,15 @@
 
 namespace shade {
 
-ClientFiles::ClientFiles(ClipboardHelper *helper, std::function<void(const gdp::session::FileFetch &)> send_fetch)
-	: helper_(helper) {
-	reads_ = std::make_shared<ClientFileReads>(
-		[send_fetch = std::move(send_fetch)](uint64_t id, const ClientFileReads::Target &target, uint64_t offset,
-			bool listing) {
-			gdp::session::FileFetch fetch;
-			fetch.set_fetch_id(id);
-			fetch.set_list_id(target.list_id);
-			fetch.set_index(target.index);
-			fetch.set_offset(offset);
-			fetch.set_listing(listing);
-			send_fetch(fetch);
-		});
+ClientFiles::ClientFiles(ClipboardHelper *helper, std::shared_ptr<ClientFileReads> reads)
+	: helper_(helper), reads_(std::move(reads)) {
 	helper_->set_reads(reads_);
 }
 
 ClientFiles::~ClientFiles() {
-	// Reads from here on fail, and one the helper's server thread waits in
-	// returns at once.
+	// Reads from here on fail (SessionFiles closes `reads_`, which returns
+	// one the helper's server thread waits in at once).
 	helper_->set_reads(nullptr);
-	reads_->close();
 	if (offered_) {
 		files::ToHelper msg;
 		msg.mutable_withdraw();
@@ -62,15 +50,6 @@ void ClientFiles::add_list(const gdp::session::FileList &list) {
 		count += e.parent() == 0;
 	}
 	SHADE_LOG_INFO("files: the viewer copied %d file(s) (list %llu)", count, (unsigned long long)list.list_id());
-}
-
-void ClientFiles::answer(std::unique_ptr<gdp::Stream> stream, const gdp::session::FileAnswer &answer,
-	std::vector<uint8_t> first) {
-	reads_->answer(answer.fetch_id(), std::move(stream), std::move(first));
-}
-
-void ClientFiles::poll() {
-	reads_->dispatch();
 }
 
 } // namespace shade

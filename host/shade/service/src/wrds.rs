@@ -259,6 +259,9 @@ pub enum Event {
     /// The session's keyboard and mouse (INPUT_DEVICES), right after
     /// SessionId.
     InputDevices(InputDevices),
+    /// A static virtual channel TermService opened (VIRTUAL_CHANNEL): its
+    /// name, and shade's end of it, a handle in TermService's process.
+    VirtualChannel { name: String, handle: u32 },
 }
 
 /// The control handles of a session's keyboard and mouse, in TermService's
@@ -279,6 +282,9 @@ impl InputDevices {
 /// open: dropping it disconnects the session (which stays signed in).
 pub struct Link {
     pipe: NamedPipeClient,
+    /// shade's end of the connection's latest RDPDR channel, as
+    /// next_event sees it, whoever is reading.
+    rdpdr: tokio::sync::watch::Sender<Option<u32>>,
 }
 
 fn put_str(body: &mut Vec<u8>, s: &str) {
@@ -353,7 +359,7 @@ impl Link {
         body.extend_from_slice(&request.height.to_le_bytes());
         put_str(&mut body, &request.client_name);
         put_str(&mut body, &request.client_address);
-        let mut link = Link { pipe };
+        let mut link = Link { pipe, rdpdr: tokio::sync::watch::channel(None).0 };
         link.send(&body).await?;
         Ok(link)
     }
@@ -391,8 +397,22 @@ impl Link {
             105 => Event::Disconnected,
             106 => Event::Closed,
             107 => Event::InputDevices(InputDevices { keyboard: f.u32()?, mouse: f.u32()? }),
+            108 => {
+                let (name, handle) = (f.str()?, f.u32()?);
+                if name.eq_ignore_ascii_case("RDPDR") {
+                    self.rdpdr.send_replace(Some(handle));
+                }
+                Event::VirtualChannel { name, handle }
+            }
             t => Event::Trace(format!("(unknown event type {t})")),
         }))
+    }
+
+    /// shade's end of the connection's RDPDR channel (a handle in
+    /// TermService's process, valid while the connection is open), now and
+    /// as it changes; closed when the Link goes.
+    pub fn rdpdr(&self) -> tokio::sync::watch::Receiver<Option<u32>> {
+        self.rdpdr.subscribe()
     }
 
     /// Asks TermService to disconnect the session; Closed follows.
@@ -448,7 +468,7 @@ impl Link {
                             report(Err(anyhow!("Windows closed the connection before signing the user in")));
                             break;
                         }
-                        Ok(Some(Event::SessionId(_))) | Ok(Some(Event::InputDevices(_))) => {}
+                        Ok(Some(Event::SessionId(_) | Event::InputDevices(_) | Event::VirtualChannel { .. })) => {}
                         Err(e) => {
                             tracing::info!("{label}: {e:#}");
                             report(Err(e));
@@ -510,6 +530,7 @@ pub async fn sign_in(request: &ConnectRequest) -> Result<(Link, u32, InputDevice
                 Some(Event::Trace(text)) => tracing::debug!("signing in {}: {text}", request.user),
                 Some(Event::SessionId(id)) => tracing::info!("signing in {}: TermService created session {id}", request.user),
                 Some(Event::InputDevices(d)) => devices = d,
+                Some(Event::VirtualChannel { .. }) => {}
                 // Before sign-in, a failure is the end: Windows refused (a
                 // logon error ghost-wrds passed on, "access is denied" and
                 // the like). Dropping the link disconnects what's left.
@@ -572,6 +593,7 @@ pub async fn begin_sign_in(request: &ConnectRequest) -> Result<Begun> {
                         return Ok((id, false));
                     }
                 }
+                Some(Event::VirtualChannel { .. }) => {}
                 Some(Event::LoggedOn { session_id, .. }) => return Ok((session_id, true)),
                 Some(Event::Trace(text)) => tracing::debug!("signing in {}: {text}", request.user),
                 Some(Event::Failed { hresult, text }) => {
@@ -668,6 +690,7 @@ pub async fn test(name: &str, width: u32, height: u32) -> Result<()> {
                 Some(Event::Failed { hresult, text }) => println!("failed: 0x{hresult:08x} {text}"),
                 Some(Event::Disconnected) => println!("TermService disconnected the session"),
                 Some(Event::InputDevices(d)) => println!("the session's keyboard and mouse: {d:?}"),
+                Some(Event::VirtualChannel { name, handle }) => println!("TermService opened channel {name} (handle {handle:#x})"),
                 Some(Event::Closed) => {
                     println!("TermService closed the connection");
                     break;

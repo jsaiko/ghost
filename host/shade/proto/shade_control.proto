@@ -16,6 +16,7 @@ message ServiceToSession {
     SessionInit init = 1;  // first, exactly once
     SessionEnd end = 2;    // end the session; then the session process exits
     SessionInput input = 3;  // the session's input devices, now
+    SessionChannel channel = 4;  // a virtual channel TermService opened for the session
   }
 }
 
@@ -27,6 +28,17 @@ message ServiceToSession {
 message SessionInput {
   uint64 keyboard = 1;
   uint64 mouse = 2;
+}
+
+// One end of a static virtual channel TermService opened for the Windows
+// session (ghost-wrds's CreateVirtualChannel), as a handle in the session
+// process: a message-mode pipe, one PDU a message. Sent when the channel
+// opens, and again when the session is reconnected (a new channel); the
+// latest replaces any before it. "RDPDR" is drive redirection, which shows
+// the viewer's shared folders (gdp-spec.md §7.12) as \\tsclient\<name>.
+message SessionChannel {
+  string name = 1;
+  uint64 handle = 2;
 }
 
 message SessionInit {

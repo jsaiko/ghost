@@ -1713,7 +1713,10 @@ client that negotiated `file-clipboard` no longer sends its copies as
 text. The reference client mounts the host's
 copied files the same way under `$XDG_RUNTIME_DIR/spectre/<pid>`; on
 Windows, which has no FUSE, it offers them on the clipboard as
-Explorer's virtual files and fetches each when it is pasted.
+Explorer's virtual files and fetches each when it is pasted. The
+Windows host shows shared folders as RDP's redirected drives
+(`\\tsclient\<name>`, through Windows' own drive redirection), read-only,
+and offers `file-share` only in a session that has that channel.
 
 ### 7.13 Desktop state
 

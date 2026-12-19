@@ -8,8 +8,9 @@ way, one stream per file. With `file-clipboard` a copy pastes through the
 desktop's own file manager both ways, folders included, and with
 `file-share` the client's folders show up in the host's file manager:
 each side mounts the other's files with FUSE (a Windows client offers
-Explorer virtual files instead) and the bytes come over as they are
-read ("Paste and shared folders" below).
+Explorer virtual files instead, and the Windows host shows shared
+folders as redirected drives) and the bytes come over as they are read
+("Paste and shared folders" below).
 
 Code: libgdp's additional streams (`transport.hpp`,
 `src/transport/quic_conn.cpp`), `file_transfer.hpp` and `file_list.hpp`,
@@ -289,8 +290,20 @@ shade runs as SYSTEM:
   `FileFetch` (`ClientFileReads`, spectre's `HostFileReads` with the
   host's request and answer).
 
-`file-share` isn't offered: Windows has no FUSE to mount the client's
-folders in (ProjFS or the Cloud Files API would be the way).
+With no FUSE, the client's shared folders (`file-share`) are drives,
+`\\tsclient\<name>`, through Windows' own drive redirection
+(`session/drives/`): in a session ghost-wrds connected, UmRdpService
+opens RDP's `RDPDR` channel through the protocol provider, and shade
+plays the RDP client's part of [MS-RDPEFS] on it, announcing each share
+as a drive and answering rdpdr.sys's requests from the client with
+`FileFetch` by `share_id` and path. That was chosen over ProjFS and the
+Cloud Files API, which keep what is read on local disk and can only
+approximate read-only, and over WinFsp, a third-party driver to install;
+it costs nothing to install, and Explorer, `net use` and every program
+already know redirected drives. The price: only sessions ghost-wrds
+connected have the channel, so `file-share` isn't offered under
+`ghostd serve`, and RDPDR names its client once per channel, so the
+first viewer that shares names the drives.
 
 ## Limitations
 

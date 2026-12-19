@@ -59,6 +59,16 @@ bool audio_playback()
     return dword(L"AudioPlayback", 1) != 0;
 }
 
+bool drive_redirection()
+{
+    return dword(L"DriveRedirection", 1) != 0;
+}
+
+bool channel_byte_mode()
+{
+    return dword(L"ChannelByteMode", 0) != 0;
+}
+
 std::wstring audio_enumerator_dll()
 {
     wchar_t buf[MAX_PATH];

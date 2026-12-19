@@ -32,9 +32,9 @@ namespace shade {
 
 class ClientFiles {
 public:
-	// `send_fetch` puts a FileFetch on the control stream. `helper` outlives
-	// this.
-	ClientFiles(ClipboardHelper *helper, std::function<void(const gdp::session::FileFetch &)> send_fetch);
+	// `reads` asks the viewer for what a paste reads (SessionFiles's, which
+	// it dispatches and answers). `helper` outlives this.
+	ClientFiles(ClipboardHelper *helper, std::shared_ptr<ClientFileReads> reads);
 	~ClientFiles();
 	ClientFiles(const ClientFiles &) = delete;
 	ClientFiles &operator=(const ClientFiles &) = delete;
