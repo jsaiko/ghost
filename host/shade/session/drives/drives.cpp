@@ -66,6 +66,8 @@ void Drives::worker() {
 void Drives::set_channel(HANDLE pipe) {
 	// The old channel first: its thread stops passing PDUs to the old client.
 	channel_.reset();
+	// What Windows had of the old one is gone with it.
+	explorer_.hide_all();
 	auto channel_slot = std::make_shared<std::weak_ptr<RdpdrChannel>>();
 	auto client = std::make_shared<RdpdrClient>(
 		&fs_,
@@ -74,7 +76,14 @@ void Drives::set_channel(HANDLE pipe) {
 				c->send(pdu);
 			}
 		},
-		[this](std::function<void()> work) { run(std::move(work)); });
+		[this](std::function<void()> work) { run(std::move(work)); },
+		[this](bool shown, const std::string &dos_name, const std::string &label) {
+			if (shown) {
+				explorer_.show(dos_name, label);
+			} else {
+				explorer_.hide(dos_name);
+			}
+		});
 	std::weak_ptr<RdpdrClient> weak = client;
 	channel_ = std::make_shared<RdpdrChannel>(
 		pipe,
@@ -96,8 +105,15 @@ void Drives::set_channel(HANDLE pipe) {
 	}
 }
 
+void Drives::expect_channel() {
+	channel_expected_ = true;
+}
+
 bool Drives::available() const {
-	return channel_ && channel_->open();
+	if (!channel_) {
+		return channel_expected_;
+	}
+	return channel_->open();
 }
 
 void Drives::viewer_attached(const std::string &client_name) {

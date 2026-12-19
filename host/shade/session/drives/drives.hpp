@@ -16,6 +16,7 @@
 // Session thread, but set_reads, from SessionFiles.
 #pragma once
 
+#include "session/drives/explorer_drives.hpp"
 #include "session/drives/rdpdr_channel.hpp"
 #include "session/drives/rdpdr_client.hpp"
 #include "session/drives/share_fs.hpp"
@@ -46,7 +47,12 @@ public:
 	// ghostd.exe's SessionChannel "RDPDR": the channel, in place of any
 	// before it. Takes `pipe`.
 	void set_channel(HANDLE pipe);
-	// Whether shared folders can be shown: a channel is open.
+	// The channel will come: the session is one ghost-wrds connected, with
+	// drive redirection on, whose RDPDR channel TermService opens a moment
+	// after a viewer may already be attached. Until it does, shared folders
+	// wait for it.
+	void expect_channel();
+	// Whether shared folders can be shown: a channel is open, or coming.
 	bool available() const;
 
 	// A viewer with "file-share" was accepted: its name for the drives.
@@ -67,8 +73,11 @@ private:
 	void worker();
 
 	ClientShareFs fs_;
+	// The drives Windows took, in Explorer's This PC.
+	ExplorerDrives explorer_;
 	std::shared_ptr<RdpdrChannel> channel_;
 	std::shared_ptr<RdpdrClient> client_;
+	bool channel_expected_ = false;
 	std::string client_name_;
 	// The viewer's shares, by id: its name.
 	std::map<uint64_t, std::string> shares_;

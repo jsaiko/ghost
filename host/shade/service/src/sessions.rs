@@ -115,14 +115,14 @@ impl Session {
     /// `rdpdr` (wrds::Link::rdpdr), the one open now first: shade plays the
     /// RDP client's part in Windows' drive redirection, which shows the
     /// viewer's shared folders. Until the Link goes.
-    fn follow_channels(self: &Arc<Self>, mut rdpdr: tokio::sync::watch::Receiver<Option<u32>>) {
+    fn follow_channels(self: &Arc<Self>, mut rdpdr: tokio::sync::watch::Receiver<Option<Arc<wrds::OwnedHandle>>>) {
         let session = Arc::downgrade(self);
         tokio::spawn(async move {
             loop {
-                let handle = *rdpdr.borrow_and_update();
+                let handle = rdpdr.borrow_and_update().clone();
                 let Some(s) = session.upgrade() else { return };
                 if let Some(handle) = handle {
-                    s.pass_channel("RDPDR", handle).await;
+                    s.pass_channel("RDPDR", &handle).await;
                 }
                 drop(s);
                 if rdpdr.changed().await.is_err() {
@@ -132,11 +132,12 @@ impl Session {
         });
     }
 
-    async fn pass_channel(&self, name: &str, handle: u32) {
+    /// Gives shade a copy of `handle`, one of this process's.
+    async fn pass_channel(&self, name: &str, handle: &wrds::OwnedHandle) {
         let Some(target) = &self.handle_target else {
             return;
         };
-        let adopted = match wrds::termservice_pid().and_then(|pid| target.adopt(pid, handle)) {
+        let adopted = match target.adopt(std::process::id(), handle.value()) {
             Ok(h) => h,
             Err(e) => {
                 tracing::warn!("session {}: cannot pass it channel {name}: {e:#}", self.id);

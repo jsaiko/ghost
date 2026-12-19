@@ -37,9 +37,12 @@ public:
 	using Send = std::function<void(std::vector<uint8_t> pdu)>;
 	// Runs an I/O request: on another thread, or at once.
 	using Run = std::function<void(std::function<void()> work)>;
+	// A drive Windows took (shown), or one it no longer has: \tsclient<dos_name>,
+	// and what to call it ("Home on <viewer>").
+	using DriveShown = std::function<void(bool shown, const std::string &dos_name, const std::string &label)>;
 
 	// Held by a shared_ptr: the I/O requests it runs keep it alive.
-	RdpdrClient(ShareFs *fs, Send send, Run run);
+	RdpdrClient(ShareFs *fs, Send send, Run run, DriveShown shown = nullptr);
 	~RdpdrClient();
 	RdpdrClient(const RdpdrClient &) = delete;
 	RdpdrClient &operator=(const RdpdrClient &) = delete;
@@ -79,6 +82,7 @@ private:
 	ShareFs *fs_;
 	Send send_;
 	Run run_;
+	DriveShown shown_;
 
 	std::mutex mutex_;
 	// The handshake: the server's announce, held until there is a client

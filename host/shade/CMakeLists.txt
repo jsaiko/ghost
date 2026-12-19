@@ -86,6 +86,7 @@ add_executable(shade
   session/capture/dxgi_duplication.cpp
   session/clipboard/user_clipboard.cpp
   session/drives/drives.cpp
+  session/drives/explorer_drives.cpp
   session/drives/rdpdr_channel.cpp
   session/drives/rdpdr_client.cpp
   session/drives/share_fs.cpp

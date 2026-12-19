@@ -174,14 +174,22 @@ this needs no driver of ours. `InputHandles` is what `GetInputHandles`
 answers if they can't be made.
 
 Each session also gets Windows' own drive redirection, which shows the
-viewer's shared folders as `\\tsclient\<name>` (below). UmRdpService,
-the server side of RDP's device redirection, opens the static channel
-`RDPDR` through `CreateVirtualChannel`; ghost-wrds answers with one end
-of a message-mode pipe, one PDU a message, and passes the other end to
-ghostd.exe (`VIRTUAL_CHANNEL`), which copies it into shade, the RDP
-client's side. `DriveRedirection` = 0 turns it off (and drive mapping
-with it, `fDisableCdm`); `ChannelByteMode` = 1 makes the pipe a byte
-stream, for experiments.
+viewer's shared folders as `\\tsclient\<name>` (below). TermService
+opens the static channel `RDPDR` through `CreateVirtualChannel`, then
+leaves it to the provider to register a channel with rdpdr.sys, as
+umrdp.dll does for Windows' own RDP. ghost-wrds tells ghostd.exe
+(`VIRTUAL_CHANNEL`), which makes a message-mode pipe of its own, one
+PDU a message: it connects the server end to rdpdr.sys for the session
+(IOCTL `0x38A803`; `0x38A80B` at sign-in, `0x38A807` when it goes) and
+copies the other end into shade, the RDP client's side. rdpdr.sys takes
+these IOCTLs only from TermService or UmRdpService (it checks their
+service SIDs), so ghostd.exe makes them impersonating a copy of
+TermService's token. The connect asks for no audio channel (0x200 in
+its flags): without one rdpdr.sys fails the session, though the IOCTL
+succeeds, and only its output (0 then) says so. The pipe ghost-wrds
+answers TermService with goes unused. `DriveRedirection` = 0 turns it
+off (and drive mapping with it, `fDisableCdm`); `ChannelByteMode` = 1
+makes ghost-wrds' pipe a byte stream, for experiments.
 
 ## ghost-idd
 
@@ -289,9 +297,15 @@ case, listings kept 5 s, a file read on in order and asked again where a
 read seeks to. The drives are read-only, as a share is: an open that
 would write is refused as on a write-protected volume. They go when the
 viewer does. The first viewer that shares names the drives for the
-channel's life (RDPDR names its client once). `file-share` is offered
-only while the channel is open: not under `ghostd serve`, or with
-`DriveRedirection` = 0.
+channel's life (RDPDR names its client once). Explorer lists a drive in
+This PC only once something adds it there, which UmRdpService does for
+RDP and shade does the same way for GDP (`explorer_drives.hpp`): a
+folder shortcut class per drive in the user's classes, listed under
+`Explorer\SessionInfo\<session>\MyComputer\Namespace`, both volatile,
+and put back when Explorer resets that key as it starts. In a session
+ghost-wrds connected, `file-share` is offered from the start: the
+channel comes a moment after a viewer may attach, and what it shares
+waits for it. Not under `ghostd serve`, or with `DriveRedirection` = 0.
 
 Not yet: encoding from the swap chain here instead of capturing it again.
 

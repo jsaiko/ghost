@@ -8,6 +8,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstring>
 #include <cwctype>
@@ -259,7 +260,8 @@ struct RdpdrClient::OpenFile {
 	size_t next = 0;
 };
 
-RdpdrClient::RdpdrClient(ShareFs *fs, Send send, Run run) : fs_(fs), send_(std::move(send)), run_(std::move(run)) {}
+RdpdrClient::RdpdrClient(ShareFs *fs, Send send, Run run, DriveShown shown)
+	: fs_(fs), send_(std::move(send)), run_(std::move(run)), shown_(std::move(shown)) {}
 
 RdpdrClient::~RdpdrClient() = default;
 
@@ -268,6 +270,7 @@ void RdpdrClient::received(const uint8_t *data, size_t len) {
 	uint16_t component = in.u16();
 	uint16_t packet = in.u16();
 	if (!in.ok || component != kCore) {
+		SHADE_LOG_INFO("drives: RDPDR packet %04x:%04x (%zu bytes) ignored", component, packet, len);
 		return; // printers' (PRN) and anything else: no such devices here
 	}
 	if (packet == kIoRequest) {
@@ -292,6 +295,9 @@ void RdpdrClient::handle_core(uint16_t packet, const uint8_t *body, size_t len) 
 		have_caps_ = have_client_id_ = logged_on_ = false;
 		files_.clear();
 		for (auto &[id, d] : devices_) {
+			if (d.announced && shown_) {
+				shown_(false, d.dos_name, d.name);
+			}
 			d.announced = false;
 		}
 		if (!client_name_.empty()) {
@@ -299,6 +305,7 @@ void RdpdrClient::handle_core(uint16_t packet, const uint8_t *body, size_t len) 
 		}
 		break;
 	case kServerCapability:
+		SHADE_LOG_INFO("drives: the RDPDR server asked for capabilities");
 		send_capabilities();
 		have_caps_ = true;
 		announce_pending();
@@ -312,6 +319,7 @@ void RdpdrClient::handle_core(uint16_t packet, const uint8_t *body, size_t len) 
 			client_id_ = id;
 		}
 		have_client_id_ = true;
+		SHADE_LOG_INFO("drives: the RDPDR server confirmed client id %u", client_id_);
 		break;
 	}
 	case kUserLoggedOn:
@@ -324,10 +332,16 @@ void RdpdrClient::handle_core(uint16_t packet, const uint8_t *body, size_t len) 
 		uint32_t result = in.u32();
 		if (in.ok && result != kSuccess) {
 			SHADE_LOG_ERROR("drives: Windows refused drive %u: status 0x%08x", device, result);
+		} else if (in.ok) {
+			SHADE_LOG_INFO("drives: Windows took drive %u", device);
+			auto it = devices_.find(device);
+			if (it != devices_.end() && shown_) {
+				shown_(true, it->second.dos_name, it->second.name + " on " + client_name_);
+			}
 		}
 		break;
 	}
-	default: SHADE_LOG_DEBUG("drives: RDPDR packet 0x%04x ignored", packet); break;
+	default: SHADE_LOG_INFO("drives: RDPDR packet 0x%04x ignored", packet); break;
 	}
 }
 
@@ -459,6 +473,9 @@ void RdpdrClient::remove_share(uint64_t share_id) {
 			continue;
 		}
 		if (it->second.announced) {
+			if (shown_) {
+				shown_(false, it->second.dos_name, it->second.name);
+			}
 			Out remove;
 			remove.u16(kCore);
 			remove.u16(kDeviceListRemove);
@@ -474,6 +491,7 @@ void RdpdrClient::remove_share(uint64_t share_id) {
 
 void RdpdrClient::announce_pending() {
 	if (!have_caps_ || !logged_on_) {
+		SHADE_LOG_INFO("drives: holding the drives back (capabilities %d, signed in %d)", have_caps_, logged_on_);
 		return;
 	}
 	Out pdu;
@@ -497,6 +515,7 @@ void RdpdrClient::announce_pending() {
 	}
 	if (count) {
 		pdu.set_u32(4, count);
+		SHADE_LOG_INFO("drives: announced %u drive(s) to Windows", count);
 		send_(std::move(pdu.b));
 	}
 }
@@ -745,6 +764,10 @@ void RdpdrClient::handle_irp(std::vector<uint8_t> pdu) {
 	const uint32_t minor = in.u32();
 	if (!in.ok) {
 		return;
+	}
+	static std::atomic<bool> first_irp{true};
+	if (first_irp.exchange(false)) {
+		SHADE_LOG_INFO("drives: Windows' first request: device %u, major %u, minor %u", device_id, major, minor);
 	}
 	Out out;
 	out.u16(kCore);

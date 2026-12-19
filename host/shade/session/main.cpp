@@ -180,6 +180,16 @@ bool is_gdp_winstation(const std::wstring &winstation) {
 		(winstation.size() == n || winstation[n] == L'#');
 }
 
+// Whether ghost-wrds gives a GDP session's RDPDR a channel: its
+// DriveRedirection switch (wrds/config.hpp), on unless set to 0.
+bool wrds_drive_redirection() {
+	DWORD value = 1;
+	DWORD size = sizeof value;
+	RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ghost\\wrds", L"DriveRedirection", RRF_RT_REG_DWORD, nullptr, &value,
+		&size);
+	return value != 0;
+}
+
 // Set when this session is GDP's (ghost-wrds connected it): it ends if the
 // console or an RDP or Horizon client takes it, as they can at any time.
 std::atomic<bool> g_end_on_take_over{false};
@@ -489,9 +499,14 @@ int main(int argc, char **argv) {
 	// The viewer's shared folders are drives, \\tsclient\<name>, through
 	// Windows' drive redirection (drives/drives.hpp), once ghostd.exe passes
 	// the channel ghost-wrds opened for it: "file-share" is offered to the
-	// viewers that come while it is open. Declared before `files`, which
+	// viewers that come while it is open, or coming. Declared before `files`, which
 	// reads for it, to outlive it.
 	shade::Drives drives;
+	// In a session ghost-wrds connected, the channel comes just after a
+	// viewer may attach: "file-share" is offered from the start.
+	if (g_end_on_take_over && wrds_drive_redirection()) {
+		drives.expect_channel();
+	}
 	std::mutex channel_mutex;
 	HANDLE pending_channel = nullptr; // from the service's thread, under channel_mutex
 	std::unique_ptr<shade::SessionFiles> files;

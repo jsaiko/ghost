@@ -94,15 +94,13 @@ Limitations section.
   and a helper's read timing out (its late answer dropped by request
   number, the next read served).
 - Shared folders as redirected drives (`host/shade/session/drives/`,
-  RDPDR through ghost-wrds) are tested only against a stand-in RDPDR
-  server and folder (`tests/rdpdr_client_test.cpp`) and a stand-in
-  TermService's channel (`tests/wrds_test.cpp`). Untested against
-  UmRdpService: that it takes a message-mode pipe as the channel (and
-  whether its data is framed in CHANNEL_PDU_HEADERs, which
-  `rdpdr_channel.cpp` detects), the handshake waiting for a viewer's name,
-  the drives appearing in Explorer and `net use`, reads of large files,
-  thumbnails, a share taken back with files open, and a reconnected
-  session's new channel.
+  RDPDR through ghost-wrds) are tested against rdpdr.sys by hand: the
+  handshake (unframed, one PDU a message), a drive taken, opened as
+  `\\tsclient\Home` and listed in This PC, for a new session and a
+  reconnected one, two users at once. Untested: reads of large files,
+  thumbnails, a share taken back with files open, a viewer leaving (its
+  This PC entry going), Explorer restarting later, and the disconnect
+  IOCTL.
 - Rate control and FEC (`host/shade/session/rate/`) are tested only
   against shade-probe over loopback, with loss made in the probe: the
   parity adapting and repair keyframes spaced by profile. Untested: the
