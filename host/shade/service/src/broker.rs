@@ -19,11 +19,6 @@ use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use quinn::crypto::rustls::QuicClientConfig;
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{CertificateError, DigitallySignedStruct, SignatureScheme};
-use sha2::{Digest, Sha256};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::time::timeout;
 
@@ -96,7 +91,7 @@ impl BrokerConfig {
                 other => bail!("line {}: unknown setting {other:?}", n + 1),
             }
         }
-        if cfg.address.is_empty() || !is_sha256_hex(&cfg.cert_sha256) || cfg.device_id.is_empty() {
+        if cfg.address.is_empty() || !gdpnet::is_sha256_hex(&cfg.cert_sha256) || cfg.device_id.is_empty() {
             bail!("address, cert_sha256 and device_id go together (`ghostd join` writes all three)");
         }
         Ok(cfg)
@@ -115,14 +110,6 @@ impl BrokerConfig {
     }
 }
 
-fn sha256_hex(data: &[u8]) -> String {
-    Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn is_sha256_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-}
-
 /// §13.2: a join token as Veil's admin UI prints it,
 /// `<id>.<secret>:sha256:<fingerprint>`. The part before ":sha256:" goes to
 /// Veil; the fingerprint is Veil's certificate, pinned before anything is
@@ -130,7 +117,7 @@ fn is_sha256_hex(s: &str) -> bool {
 fn parse_token(token: &str) -> Result<(&str, String)> {
     let (secret, pin) = token.rsplit_once(":sha256:").context("the token has no \":sha256:<fingerprint>\" part")?;
     let pin = pin.to_ascii_lowercase();
-    if !is_sha256_hex(&pin) || !secret.contains('.') {
+    if !gdpnet::is_sha256_hex(&pin) || !secret.contains('.') {
         bail!("malformed token: copy the whole of it from Veil's admin UI");
     }
     Ok((secret, pin))
@@ -153,66 +140,15 @@ fn split_address(address: &str) -> Result<(String, u16)> {
     }
 }
 
-fn provider() -> Arc<CryptoProvider> {
-    // ring, as the lobby uses.
-    #[allow(deprecated)]
-    Arc::new(rustls::crypto::ring::default_provider())
-}
-
-/// Accepts exactly the certificate whose SHA-256 is the pin. The handshake
-/// signature is still checked, so the peer must hold its key.
-#[derive(Debug)]
-struct PinnedServer {
-    pin: String,
-    provider: Arc<CryptoProvider>,
-}
-
-impl ServerCertVerifier for PinnedServer {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        if sha256_hex(end_entity) == self.pin {
-            Ok(ServerCertVerified::assertion())
-        } else {
-            Err(rustls::Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider.signature_verification_algorithms.supported_schemes()
-    }
-}
-
 /// A client endpoint presenting the host certificate and pinning Veil's.
 fn endpoint(cert: &HostCert, pin: &str) -> Result<quinn::Endpoint> {
-    let provider = provider();
-    let mut crypto = rustls::ClientConfig::builder_with_provider(provider.clone())
+    // ring, as the lobby uses.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut crypto = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PinnedServer { pin: pin.to_ascii_lowercase(), provider }))
+        .with_custom_certificate_verifier(gdpnet::PinnedServer::new(pin))
         .with_client_auth_cert(vec![cert.cert.clone()], cert.key.clone_key())
         .context("building the host channel's TLS config")?;
     crypto.alpn_protocols = vec![ALPN.to_vec()];
@@ -223,9 +159,8 @@ fn endpoint(cert: &HostCert, pin: &str) -> Result<quinn::Endpoint> {
     transport.max_concurrent_bidi_streams(MAX_LOGIN_STREAMS.into());
     transport.max_concurrent_uni_streams(0u32.into());
     client.transport_config(Arc::new(transport));
-    let socket = crate::bind_dual_stack(0).context("binding the host channel's UDP socket")?;
-    let mut endpoint =
-        quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, Arc::new(quinn::TokioRuntime))?;
+    let mut endpoint = gdpnet::bind_dual_stack(0, quinn::EndpointConfig::default(), None)
+        .context("binding the host channel's UDP socket")?;
     endpoint.set_default_client_config(client);
     Ok(endpoint)
 }
@@ -547,70 +482,35 @@ mod tests {
         assert!(split_address("veil:notaport").is_err());
     }
 
-    /// Veil's side of the handshake, for the stand-in below: any client
-    /// certificate, checked against the pin afterwards as Veil does.
-    #[derive(Debug)]
-    struct AnyClientCert(Arc<CryptoProvider>);
-
-    impl rustls::server::danger::ClientCertVerifier for AnyClientCert {
-        fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
-            &[]
-        }
-        fn verify_client_cert(
-            &self,
-            _end_entity: &CertificateDer<'_>,
-            _intermediates: &[CertificateDer<'_>],
-            _now: UnixTime,
-        ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
-            Ok(rustls::server::danger::ClientCertVerified::assertion())
-        }
-        fn verify_tls12_signature(
-            &self,
-            message: &[u8],
-            cert: &CertificateDer<'_>,
-            dss: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            verify_tls12_signature(message, cert, dss, &self.0.signature_verification_algorithms)
-        }
-        fn verify_tls13_signature(
-            &self,
-            message: &[u8],
-            cert: &CertificateDer<'_>,
-            dss: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            verify_tls13_signature(message, cert, dss, &self.0.signature_verification_algorithms)
-        }
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            self.0.signature_verification_algorithms.supported_schemes()
-        }
-    }
-
     /// A stand-in for Veil's lobby port on gdp-host/1: its certificate's
     /// fingerprint and the endpoint.
     fn fake_veil(dir: &Path) -> (String, quinn::Endpoint) {
         let veil_cert = crate::cert::load_or_create(&dir.join("veil"), "veil.test").unwrap();
-        let provider = provider();
-        let mut tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        // Veil's side of the handshake: any client certificate, checked
+        // against the pin afterwards (accept), as Veil does.
+        let mut tls = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
-            .with_client_cert_verifier(Arc::new(AnyClientCert(provider)))
+            .with_client_cert_verifier(gdpnet::AnyClientCert::new())
             .with_single_cert(vec![veil_cert.cert.clone()], veil_cert.key.clone_key())
             .unwrap();
         tls.alpn_protocols = vec![ALPN.to_vec()];
         let server = quinn::ServerConfig::with_crypto(Arc::new(
             quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap(),
         ));
-        let socket = crate::bind_dual_stack(0).unwrap();
-        let endpoint =
-            quinn::Endpoint::new(quinn::EndpointConfig::default(), Some(server), socket, Arc::new(quinn::TokioRuntime))
-                .unwrap();
+        let endpoint = gdpnet::bind_dual_stack(0, quinn::EndpointConfig::default(), Some(server)).unwrap();
         (veil_cert.sha256, endpoint)
     }
 
     async fn accept(veil: &quinn::Endpoint, host_pin: &str) -> (quinn::Connection, quinn::SendStream, quinn::RecvStream) {
         let conn = veil.accept().await.unwrap().await.unwrap();
-        let identity = conn.peer_identity().unwrap().downcast::<Vec<CertificateDer<'static>>>().unwrap();
-        assert_eq!(sha256_hex(&identity[0]), host_pin, "the host presents its host certificate");
+        assert_eq!(
+            gdpnet::peer_fingerprint(conn.peer_identity()).as_deref(),
+            Some(host_pin),
+            "the host presents its host certificate"
+        );
         let (tx, rx) = conn.accept_bi().await.unwrap();
         (conn, tx, rx)
     }
@@ -669,8 +569,13 @@ mod tests {
                 mode: crate::sessions::LaunchMode::Child,
             }),
             only_account: None,
+            // One wrong password is enough to be refused, for the check below.
+            penalties: preauth::Penalties::new(preauth::PenaltyConfig {
+                authfail: Duration::from_secs(60),
+                ..Default::default()
+            }),
         });
-        let channel = tokio::spawn(run(cfg.clone(), cert.clone(), lobby));
+        let channel = tokio::spawn(run(cfg.clone(), cert.clone(), lobby.clone()));
         let (conn, mut tx, mut rx) = accept(&veil, &cert.sha256).await;
         match next(&mut rx).await {
             Msg::Hello(h) => assert_eq!(h.device_id, "dev-7"),
@@ -701,6 +606,19 @@ mod tests {
         match lobby_next(&mut lrx).await {
             lobby_envelope::Msg::Error(e) => assert_eq!(e.code, LobbyErrorCode::LobbyErrorAuthFailed as i32),
             other => panic!("expected LobbyError, got {other:?}"),
+        }
+        // The penalty is the client's, as Veil names it, not Veil's: its
+        // next login is refused before any password is asked for.
+        let client: std::net::IpAddr = "192.0.2.9".parse().unwrap();
+        assert!(lobby.penalties.refuses(client));
+        assert!(!lobby.penalties.refuses(conn.remote_address().ip()));
+        let (mut ltx, mut lrx) = conn.open_bi().await.unwrap();
+        write_frame(&mut ltx, &LoginStreamOpen { forwarded_for: "192.0.2.9".into(), client_id: "test".into() })
+            .await
+            .unwrap();
+        match lobby_next(&mut lrx).await {
+            lobby_envelope::Msg::Error(e) => assert_eq!(e.code, LobbyErrorCode::LobbyErrorAuthFailed as i32),
+            other => panic!("expected a refusal, got {other:?}"),
         }
         channel.abort();
         conn.close(0u32.into(), b"");

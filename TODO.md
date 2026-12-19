@@ -87,14 +87,12 @@ Limitations section.
   over 4 GiB, cancelling, a disconnect mid-paste, the lock screen or UAC
   coming up during a paste, Win+V's history.
 - The clipboard helper doing all clipboard work (2026-12-18) is tested
-  only by hand against shade-probe: a copy made before the helper started
-  listed, text both ways (CRLF on the session's side), a session copy, the
-  viewer's copy, then the session's copy again. Untested: a viewer's copy
-  pasted in Explorer since the change, and anything under the service
-  (Explorer copies, text from Notepad and a browser, the viewer's text and
-  files, a copy made while detached listed on reconnect). A helper whose
-  read of shade timed out stays unable to read until it is
-  restarted, which no longer happens with each viewer.
+  against shade-probe by hand, and with spectre under the service for
+  copy and paste of files and text both ways. Untested: a copy made while
+  detached listed on reconnect, and the viewer's text sent before Windows
+  has signed the user in reaching the clipboard once the helper starts.
+  A helper whose read of shade timed out stays unable to read until it
+  is restarted, which no longer happens with each viewer.
 - Rate control and FEC (`host/shade/session/rate/`) are tested only
   against shade-probe over loopback, with loss made in the probe: the
   parity adapting and repair keyframes spaced by profile. Untested: the
@@ -110,6 +108,11 @@ Limitations section.
   any session's video keeps every viewer's display awake. Per session
   needs the power requests' processes: `powercfg /requests`'s source
   (`CallNtPowerInformation(GetPowerRequestList)`) is undocumented.
+- ghostd.exe's pre-authentication limits (`preauth`: MaxStartups,
+  PerSourcePenalties) are tested only in `cargo test`: a wrong password
+  on a login Veil relays penalises the client's address, whose next
+  login is refused. Untested: direct connections refused before the
+  handshake, MaxStartups' drops and QUIC Retry under a flood.
 - Joining Veil (`ghostd join`, `service/src/broker.rs`) is tested against
   a stand-in for Veil in `cargo test` only (join, hello, snapshot, a
   relayed login refused, leave), not against a real veild, through

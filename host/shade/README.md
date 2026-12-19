@@ -5,8 +5,10 @@ users per host (RDSH-style), the way VMware Horizon serves Blast
 sessions, without RDP in the display path. Its programs are named after
 their Linux counterparts: `ghostd.exe` is the service (on Linux, ghostd
 with ghostseat and ghostauth), and `shade.exe` streams a session (on
-Linux, wraith). They are their own code, independent of the Linux host's,
-and share only `libgdp` with the rest of ghost.
+Linux, wraith). They are their own programs: the C++ shares only
+`libgdp` with the rest of ghost, and `ghostd.exe` uses the Linux host's
+portable Rust crates `gdpnet` (certificates, pins, sockets) and
+`preauth` (limits on unauthenticated connections).
 
 ## Parts
 
@@ -31,6 +33,13 @@ spectre ────session (gdp/1, UDP 47100+)───────────
 - Signs users in with their Windows password (`LogonUserW`, network
   logon): local accounts as `name`, domain ones as `DOMAIN\name` or a UPN.
   Every failure is `AUTH_FAILED`, after a 2 s delay.
+- Limits connections that haven't signed in yet as sshd and the Linux
+  ghostd do (`preauth`, docs/design/preauth.md), before the QUIC
+  handshake: MaxStartups drops new ones at random from 10 open, all of
+  them at 100 (`--max-startups`), and PerSourcePenalties refuses an
+  address for a while after failed or abandoned logins
+  (`--per-source-penalties`; a login Veil relays counts against the
+  client's address, not Veil's).
 - Offers one session type, `desktop`. A user's running session is
   reattached to; otherwise `shade -S` is started.
 - Sends the session its secret and the port range

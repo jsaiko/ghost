@@ -36,7 +36,6 @@ pub mod proto {
 }
 
 use std::future::Future;
-use std::net::{Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -71,9 +70,29 @@ pub struct ServeArgs {
     /// for `serve`, %ProgramData%\ghost\shade for the service.
     #[arg(long)]
     pub state_dir: Option<PathBuf>,
+    /// sshd's MaxStartups for the lobby's unauthenticated connections:
+    /// "start:rate:full" or "N" (default 10:30:100).
+    #[arg(long, value_parser = check_max_startups)]
+    pub max_startups: Option<String>,
+    /// sshd's PerSourcePenalties: "no", "yes", or keyword:time items
+    /// (authfail, noauth, grace-exceeded, max, min), comma-separated.
+    #[arg(long, value_parser = check_penalties)]
+    pub per_source_penalties: Option<String>,
     /// Extra arguments for each shade, e.g. "-v" or "-b 30".
     #[arg(long, allow_hyphen_values = true, num_args = 1..)]
     pub session_args: Vec<String>,
+}
+
+// The two preauth settings are kept as written, so the service's command
+// line carries them as given; clap checks them here.
+fn check_max_startups(s: &str) -> Result<String> {
+    s.parse::<preauth::MaxStartups>()?;
+    Ok(s.to_string())
+}
+
+fn check_penalties(s: &str) -> Result<String> {
+    preauth::PenaltyConfig::default().apply_overrides(s)?;
+    Ok(s.to_string())
 }
 
 impl ServeArgs {
@@ -92,6 +111,18 @@ impl ServeArgs {
         (self.session_port_base, self.session_port_base + (self.session_ports - 1))
     }
 
+    pub fn max_startups(&self) -> preauth::MaxStartups {
+        self.max_startups.as_deref().and_then(|s| s.parse().ok()).unwrap_or_default()
+    }
+
+    pub fn penalties(&self) -> preauth::PenaltyConfig {
+        let mut cfg = preauth::PenaltyConfig::default();
+        if let Some(s) = &self.per_source_penalties {
+            let _ = cfg.apply_overrides(s); // checked when parsed
+        }
+        cfg
+    }
+
     /// The arguments the installed service runs with: these settings, with
     /// the installed paths left to their defaults.
     pub fn service_cli(&self) -> Vec<String> {
@@ -103,6 +134,13 @@ impl ServeArgs {
             "--session-ports".into(),
             self.session_ports.to_string(),
         ];
+        if let Some(s) = &self.max_startups {
+            out.extend(["--max-startups".into(), s.clone()]);
+        }
+        if let Some(s) = &self.per_source_penalties {
+            out.extend(["--per-source-penalties".into(), s.clone()]);
+        }
+        // Last: it takes every argument after it.
         if !self.session_args.is_empty() {
             out.push("--session-args".into());
             out.extend(self.session_args.iter().cloned());
@@ -224,16 +262,6 @@ fn host_name() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "localhost".into())
 }
 
-/// A dual-stack UDP socket: IPv6 and, mapped, IPv4 (Windows defaults to
-/// IPv6-only).
-fn bind_dual_stack(port: u16) -> Result<std::net::UdpSocket> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-    socket.set_only_v6(false)?;
-    socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
-    Ok(socket.into())
-}
-
 fn server_config(cert: &cert::HostCert) -> Result<quinn::ServerConfig> {
     // ring, as the rest of ghost uses; its lack of post-quantum key
     // exchange is what the deprecation is about.
@@ -289,15 +317,11 @@ pub async fn serve(args: ServeArgs, mode: Mode, stop: impl Future<Output = ()>) 
             tracing::info!("broker_only: no lobby listener; logins come through Veil");
             None
         }
-        _ => {
-            let socket = bind_dual_stack(args.port).with_context(|| format!("binding UDP port {}", args.port))?;
-            Some(quinn::Endpoint::new(
-                quinn::EndpointConfig::default(),
-                Some(server_config(&cert)?),
-                socket,
-                Arc::new(quinn::TokioRuntime),
-            )?)
-        }
+        // Dual-stack: IPv6 and, mapped, IPv4 (Windows defaults to IPv6-only).
+        _ => Some(
+            gdpnet::bind_dual_stack(args.port, quinn::EndpointConfig::default(), Some(server_config(&cert)?))
+                .with_context(|| format!("binding UDP port {}", args.port))?,
+        ),
     };
 
     let (launch_mode, only_account) = match mode {
@@ -334,7 +358,9 @@ pub async fn serve(args: ServeArgs, mode: Mode, stop: impl Future<Output = ()>) 
             mode: launch_mode,
         }),
         only_account,
+        penalties: preauth::Penalties::new(args.penalties()),
     });
+    let startups = preauth::StartupLimiter::new(args.max_startups());
     if let Some(b) = broker {
         tracing::info!("joined to Veil at {} as device {}", b.address, b.device_id);
         tokio::spawn(broker::run(b, cert.clone(), lobby.clone()));
@@ -345,11 +371,32 @@ pub async fn serve(args: ServeArgs, mode: Mode, stop: impl Future<Output = ()>) 
         tokio::select! {
             incoming = async { match &endpoint { Some(e) => e.accept().await, None => std::future::pending().await } } => {
                 let Some(incoming) = incoming else { break };
+                // Every refusal here happens before the handshake: no
+                // crypto, no password check (preauth, as the Linux ghostd).
+                let source = gdpnet::canonical(incoming.remote_address());
+                if lobby.penalties.refuses(source.ip()) {
+                    tracing::debug!("{source}: refusing a penalised source");
+                    incoming.refuse();
+                    continue;
+                }
+                // Under load, a client proves its address (one extra round
+                // trip) before it may take a MaxStartups slot.
+                if startups.under_pressure() && !incoming.remote_address_validated() && incoming.may_retry() {
+                    if let Err(e) = incoming.retry() {
+                        e.into_incoming().ignore();
+                    }
+                    continue;
+                }
+                let Some(slot) = startups.try_acquire() else {
+                    tracing::warn!("{source}: dropping a connection, too many unauthenticated (--max-startups)");
+                    incoming.refuse();
+                    continue;
+                };
                 let lobby = lobby.clone();
                 tokio::spawn(async move {
                     match incoming.await {
-                        Ok(conn) => lobby.serve(conn).await,
-                        Err(e) => tracing::debug!("handshake failed: {e}"),
+                        Ok(conn) => lobby.serve(conn, slot).await,
+                        Err(e) => tracing::debug!("{source}: handshake failed: {e}"),
                     }
                 });
             }

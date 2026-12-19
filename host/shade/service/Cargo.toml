@@ -5,7 +5,9 @@ edition = "2021"
 license = "GPL-3.0-only"
 description = "ghostd.exe: the Windows host's service -- lobby, sign-in, session tokens"
 
-# Its own workspace: the Windows host is independent of the Linux host's (host/Cargo.toml).
+# Its own workspace, apart from the Linux host's (host/Cargo.toml), whose
+# portable library crates it shares: certificates and sockets (gdpnet), and
+# the limits on unauthenticated connections (preauth).
 [workspace]
 
 [[bin]]
@@ -16,14 +18,15 @@ path = "src/main.rs"
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
+gdpnet = { path = "../../gdpnet" }
 hmac = "0.12"
+preauth = { path = "../../preauth" }
 prost = "0.13"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
 rand = "0.9"
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 sha2 = "0.10"
-socket2 = "0.5"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "fs", "process", "sync", "time", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
