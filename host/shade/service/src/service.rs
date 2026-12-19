@@ -137,7 +137,8 @@ fn files_to_install(session_exe: &Path) -> Result<Vec<PathBuf>> {
 
 /// Copies `src` over `dst`. ghost-wrds.dll can't be overwritten while
 /// TermService has it loaded, but it can be renamed: the old file moves
-/// aside, and a later install deletes it once nothing has it loaded.
+/// aside, to be deleted at the next boot, or by a later install once
+/// nothing has it loaded.
 pub fn replace_file(src: &Path, dst: &Path) -> Result<()> {
     let name = dst.file_name().ok_or_else(|| anyhow!("{} has no file name", dst.display()))?.to_string_lossy().into_owned();
     if let Some(Ok(entries)) = dst.parent().map(std::fs::read_dir) {
@@ -153,11 +154,24 @@ pub fn replace_file(src: &Path, dst: &Path) -> Result<()> {
         Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
             let aside = dst.with_file_name(format!("{name}.old-{}", crate::sessions::now_unix()));
             std::fs::rename(dst, &aside).with_context(|| format!("moving {} aside", dst.display()))?;
+            delete_at_boot(&aside);
             std::fs::copy(src, dst).with_context(|| format!("copying {} to {}", src.display(), dst.display()))?;
             println!("{name} is in use; the new one takes effect when the program using it restarts");
             Ok(())
         }
         Err(e) => Err(e).with_context(|| format!("copying {} to {}", src.display(), dst.display())),
+    }
+}
+
+/// Has Windows delete `path` as it next starts (it can't be deleted
+/// while it is loaded). Best effort: a later install deletes it too.
+fn delete_at_boot(path: &Path) {
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: `wide` is NUL-terminated and outlives the call; a null new
+    // name asks for deletion.
+    if unsafe { MoveFileExW(wide.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) } == 0 {
+        tracing::debug!("cannot schedule {} for deletion at boot", path.display());
     }
 }
 
