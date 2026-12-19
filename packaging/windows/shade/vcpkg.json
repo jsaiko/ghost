@@ -1,0 +1,18 @@
+{
+  "$comment": "shade (the Windows host, host/shade) dependencies: libgdp's, plus x264 for the software encoder and opus for audio -- see host/shade/README.md.",
+  "name": "ghost-shade-windows",
+  "version-string": "0",
+  "dependencies": [
+    {
+      "name": "ngtcp2",
+      "features": [
+        "openssl"
+      ]
+    },
+    "openssl",
+    "opus",
+    "protobuf",
+    "x264",
+    "zstd"
+  ]
+}

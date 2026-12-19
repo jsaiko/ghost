@@ -1,0 +1,55 @@
+[package]
+name = "ghostd"
+version = "0.6.68"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "ghostd.exe: the Windows host's service -- lobby, sign-in, session tokens"
+
+# Its own workspace, apart from the Linux host's (host/Cargo.toml), whose
+# portable library crates it shares: certificates and sockets (gdpnet), and
+# the limits on unauthenticated connections (preauth).
+[workspace]
+
+[[bin]]
+name = "ghostd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+gdpnet = { path = "../../gdpnet" }
+hmac = "0.12"
+preauth = { path = "../../preauth" }
+prost = "0.13"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rand = "0.9"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "fs", "process", "sync", "time", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zeroize = "1"
+windows-service = "0.8"
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_Environment",
+  "Win32_System_IO",
+  "Win32_System_Pipes",
+  "Win32_System_Registry",
+  "Win32_System_RemoteDesktop",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+] }
+
+[build-dependencies]
+prost-build = "0.13"
+protox = "0.7"
+
+[profile.release]
+debug = true

@@ -46,6 +46,7 @@ private:
 	QWidget *build_choice_page();
 	QWidget *build_prompt_page();
 	QWidget *build_take_over_page();
+	QWidget *build_log_out_page();
 	QWidget *build_fatal_page();
 	QWidget *build_footer();
 
@@ -70,6 +71,11 @@ private:
 	// it over, and resumes it with -T or ends the login.
 	void ask_take_over(const std::string &session_type);
 	void take_over();
+	// The running session is open under another protocol (a Windows host's
+	// Remote Desktop or console session): asks whether to have the host log
+	// it out for a new one (SessionOpen.log_out_other) or end the login.
+	void ask_log_out(const std::string &session_type, const std::string &protocol);
+	void log_out_other();
 
 	void launch_spectre(const QString &host, uint16_t port, const QString &token, const QString &cert_sha256);
 	void handle_spectre_finished(int exit_code, bool crashed);
@@ -84,6 +90,8 @@ private:
 	QWidget *choice_page_ = nullptr;
 	QWidget *prompt_page_ = nullptr;
 	QWidget *take_over_page_ = nullptr;
+	QWidget *log_out_page_ = nullptr;
+	QLabel *log_out_message_ = nullptr;
 
 	QLineEdit *username_edit_ = nullptr;
 	QLineEdit *password_edit_ = nullptr;

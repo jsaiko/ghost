@@ -1,0 +1,76 @@
+; SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
+; SPDX-License-Identifier: GPL-3.0-only
+;
+; ghost-idd: the display of GDP sessions (driver.cpp). TermService creates
+; the device, SWD\RemoteDisplayEnum\ghost_remoteidd&SessionId_N, for each
+; session ghost-wrds asks it for, with the hardware ID ghost-wrds names.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Display
+ClassGUID   = {4D36E968-E325-11CE-BFC1-08002BE10318}
+ClassVer    = 2.0
+Provider    = %Manufacturer%
+CatalogFile = ghost-idd.cat
+DriverVer   = 12/16/2026,0.1.0.0
+PnpLockdown = 1
+
+[ControlFlags]
+; TermService creates the device; nothing installs it by hand.
+ExcludeFromSelect = *
+
+[Manufacturer]
+%Manufacturer% = Standard,NTamd64
+
+[Standard.NTamd64]
+%DeviceDesc% = GhostIdd_Install, ghost_remoteidd
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+ghost-idd.dll = 1
+
+[DestinationDirs]
+GhostIdd_Files = 12,UMDF
+
+[GhostIdd_Files]
+ghost-idd.dll
+
+[GhostIdd_Install.NT]
+CopyFiles = GhostIdd_Files
+
+[GhostIdd_Install.NT.hw]
+AddReg = GhostIdd_HardwareSettings
+
+[GhostIdd_HardwareSettings]
+HKR,, "UpperFilters", %REG_MULTI_SZ%, "IndirectKmd"
+HKR,, Security, , "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;NS)"
+
+[GhostIdd_Install.NT.Services]
+AddService = WUDFRd, 0x000001fa, WUDFRd_ServiceInstall
+
+[WUDFRd_ServiceInstall]
+DisplayName   = %WUDFRdDisplayName%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\WUDFRd.sys
+
+[GhostIdd_Install.NT.Wdf]
+UmdfService              = GhostIdd, GhostIdd_UmdfInstall
+UmdfServiceOrder         = GhostIdd
+UmdfKernelModeClientPolicy = AllowKernelModeClients
+UmdfHostProcessSharing   = ProcessSharingDisabled
+
+[GhostIdd_UmdfInstall]
+UmdfLibraryVersion = 2.25.0
+ServiceBinary      = %12%\UMDF\ghost-idd.dll
+UmdfExtensions     = IddCx0102
+
+[Strings]
+Manufacturer      = "ghost"
+DeviceDesc        = "Ghost Remote Display Adapter"
+DiskName          = "ghost-idd"
+WUDFRdDisplayName = "Windows Driver Frameworks - User-mode Driver Framework Reflector"
+REG_MULTI_SZ      = 0x00010000

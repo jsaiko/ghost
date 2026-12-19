@@ -1,0 +1,117 @@
+// SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
+// SPDX-License-Identifier: GPL-3.0-only
+
+// ghostd.exe <-> shade, over the session process's stdin (service to
+// session) and stdout (session to service). Frames as gdp-spec.md §3.1: a
+// u32 LE length, then the message. Never leaves the host.
+//
+// The session process exits when its stdin closes: the service is gone,
+// and nobody is left to mint tokens for it.
+syntax = "proto3";
+
+package shade.control;
+
+message ServiceToSession {
+  oneof msg {
+    SessionInit init = 1;  // first, exactly once
+    SessionEnd end = 2;    // end the session; then the session process exits
+    SessionInput input = 3;  // the session's input devices, now
+    SessionChannel channel = 4;  // a virtual channel TermService opened for the session
+  }
+}
+
+// The keyboard and mouse ghost-wrds made for the Windows session
+// (wrds/input_devices.hpp), as handles in the session process: the viewer's
+// input goes through them, as an RDP client's does, rather than SendInput.
+// Sent after SessionInit, and again when the Windows session is reconnected
+// (new devices); 0 for none, which leaves SendInput.
+message SessionInput {
+  uint64 keyboard = 1;
+  uint64 mouse = 2;
+}
+
+// One end of a static virtual channel TermService opened for the Windows
+// session (ghost-wrds's CreateVirtualChannel), as a handle in the session
+// process: a message-mode pipe, one PDU a message. Sent when the channel
+// opens, and again when the session is reconnected (a new channel); the
+// latest replaces any before it. "RDPDR" is drive redirection, which shows
+// the viewer's shared folders (gdp-spec.md §7.12) as \\tsclient\<name>.
+message SessionChannel {
+  string name = 1;
+  uint64 handle = 2;
+}
+
+message SessionInit {
+  // The secret the service mints session tokens with (gdp-spec.md §4.8),
+  // 32 random bytes.
+  bytes session_secret = 1;
+  // The UDP ports the session may listen on: the first free one of
+  // [port_base, port_base + port_count).
+  uint32 port_base = 2;
+  uint32 port_count = 3;
+  // The session type the client asked for, for the logs.
+  string session_type = 4;
+  // The account the session is for: the "uid" its tokens are minted for
+  // (the RID of the user's SID) and the name its viewer is shown. The
+  // session process may run as SYSTEM, which is neither.
+  uint32 user_rid = 5;
+  string user_name = 6;
+}
+
+// Ends the session before its viewer asks to: the session process closes
+// the viewer with `code` and exits. Sent when Windows refuses the sign-in
+// the session was started for.
+message SessionEnd {
+  uint32 code = 1;     // a gdp-spec.md §12 code
+  string message = 2;  // for the session's log
+}
+
+message SessionToService {
+  oneof msg {
+    SessionReady ready = 1;     // the answer to SessionInit, on success
+    SessionFailed failed = 2;   // the answer to SessionInit, on failure; then it exits
+    ViewerChanged viewer = 3;   // a viewer attached or left
+    SessionResize resize = 4;   // the viewer wants the session this size
+    SessionLogout logout = 5;   // the viewer asked to end the session; then it exits
+    SessionEnding ending = 6;   // why it is ending, as it stops; then it exits
+  }
+}
+
+message SessionReady {
+  uint32 port = 1;
+  string cert_sha256 = 2;  // the session certificate's fingerprint, for Redirect.cert_sha256
+}
+
+message SessionFailed {
+  uint32 code = 1;     // a gdp-spec.md §12 code: HOST_FULL (31) or SESSION_START_FAILED (32)
+  string message = 2;  // for the service's log
+}
+
+message ViewerChanged {
+  bool attached = 1;
+}
+
+// What a viewer asked for (SessionHello.displays, ResolutionChange;
+// gdp-spec.md §7.2), already checked: even, 320-8192 a side. The service
+// resizes the Windows session if it can -- one ghost-wrds made, through
+// ghost-idd -- and the new size shows in the frames that follow.
+message SessionResize {
+  uint32 width = 1;
+  uint32 height = 2;
+  uint32 refresh_mhz = 3;    // 0: unchanged
+  uint32 scale_percent = 4;  // DPI scale, 100-500; 0: unchanged
+}
+
+// The viewer sent LogoutRequest (gdp-spec.md §7.10): end the desktop
+// session, not just the connection. The session process closes its viewer
+// with SESSION_ENDED and exits; when it has, the service logs its Windows
+// session off.
+message SessionLogout {}
+
+// The code the session process closes its viewer with (gdp-spec.md §12),
+// sent as it stops, whatever stopped it: the service reports why the
+// session ended to Veil -- ENDED_BY_LOCAL_LOGIN as a LocalLoginTakeover
+// (gdp-spec.md §13.3).
+message SessionEnding {
+  uint32 code = 1;
+}

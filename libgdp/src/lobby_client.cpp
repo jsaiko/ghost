@@ -98,12 +98,13 @@ void LobbyClient::respond(const std::string &answer) {
 	}
 }
 
-void LobbyClient::open_session(const std::string &type_id) {
+void LobbyClient::open_session(const std::string &type_id, bool log_out_other) {
 	if (!stream_) {
 		return;
 	}
 	lobby::LobbyEnvelope env;
 	env.mutable_session_open()->set_session_type(type_id);
+	env.mutable_session_open()->set_log_out_other(log_out_other);
 	if (!stream_->send_message(env)) {
 		fail("failed to encode SessionOpen");
 	}
@@ -154,7 +155,7 @@ void LobbyClient::handle_stream_data(const uint8_t *data, size_t len) {
 				list.default_type = env.session_list().default_type();
 				for (const auto &s : env.session_list().sessions()) {
 					list.running.push_back({s.session_id(), s.session_type(), s.started_at_unix(),
-						s.last_active_unix(), s.viewer_attached()});
+						s.last_active_unix(), s.viewer_attached(), s.other_protocol()});
 				}
 				// The caller's open_session() call (from anywhere after
 				// this returns) is what actually sends SessionOpen -- same

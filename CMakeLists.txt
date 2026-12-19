@@ -102,12 +102,29 @@ else()
   set(GHOST_BUILD_HOST OFF)
 endif()
 
+# shade, the Windows host (host/shade/README.md): independent of the Linux
+# host above, sharing only libgdp. Off by default; its dependencies come
+# from packaging/windows/shade/vcpkg.json.
+if(WIN32)
+  option(GHOST_BUILD_SHADE "Build shade, the Windows host" OFF)
+else()
+  set(GHOST_BUILD_SHADE OFF)
+endif()
+# Turning it off builds libgdp (and shade, if on) without the client's
+# FFmpeg, SDL and Vulkan dependencies.
+option(GHOST_BUILD_CLIENT "Build spectre" ON)
+
 add_subdirectory(libgdp)
 if(GHOST_BUILD_HOST)
   add_subdirectory(host/ifd-ghost)
   add_subdirectory(host/wraith)
 endif()
-add_subdirectory(client/spectre)
+if(GHOST_BUILD_SHADE)
+  add_subdirectory(host/shade)
+endif()
+if(GHOST_BUILD_CLIENT)
+  add_subdirectory(client/spectre)
+endif()
 # The launcher is the one part of the client that needs Qt; turning it off
 # builds libgdp and spectre alone (a machine without Qt, or CI).
 option(GHOST_BUILD_LAUNCHER "Build spectre-qt (needs Qt 6 Widgets)" ON)

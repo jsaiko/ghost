@@ -465,6 +465,35 @@ void ConnectWindow::choose_session(const gdp::SessionListInfo &list) {
 	// One session per uid: an already-running session is resumed no matter
 	// what type is requested (gdp-spec.md §4.6), so there's nothing to ask.
 	if (!list.running.empty()) {
+		// Open under another protocol (a Windows host's Remote Desktop or
+		// console session): GDP can't reconnect it, only have the host log
+		// it out for a new one, which loses unsaved work. Ask first.
+		const std::string &other = list.running.front().other_protocol;
+		if (!other.empty()) {
+			QMessageBox box(QMessageBox::Warning, "spectre",
+				tr("Your session is open on %1, which can't be reconnected from here. Log it out and "
+				   "start a new session?\n\nAny unsaved work in it could be lost.")
+					.arg(QString::fromStdString(other)),
+				QMessageBox::NoButton, this);
+			QPushButton *log_out = box.addButton(tr("Log out and reconnect"), QMessageBox::AcceptRole);
+			box.addButton(QMessageBox::Cancel);
+			box.setDefaultButton(QMessageBox::Cancel);
+			prompt_dialog_ = &box;
+			box.exec();
+			prompt_dialog_ = nullptr;
+			// As below: the login may have ended while it was open.
+			if (!login_client_) {
+				return;
+			}
+			if (box.clickedButton() != log_out) {
+				reset_login();
+				set_busy(false);
+				return;
+			}
+			login_client_->open_session(list.running.front().session_type, true);
+			set_busy(true, tr("Logging out your other session…"));
+			return;
+		}
 		// Open on another client: ask now, while the login can still go
 		// on, rather than let spectre be refused and log in again. Not
 		// when the user already agreed (the retry after a refusal).

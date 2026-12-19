@@ -11,6 +11,11 @@ Limitations section.
   `plasmalogin-autologin` aren't in `DEFAULT_SERVICES`), and outside
   Debian nothing hooks ghostlogin in: docs/install/host.md should say
   which line to add to the display manager's PAM stack.
+- ghostd still refuses a login while the user is at the console
+  (`LOCAL_SESSION_ACTIVE`). It could offer what the Windows host's
+  ghostd.exe does (gdp-spec.md §4.6): list that session with
+  `SessionInfo.other_protocol = "the console"` and, on a `SessionOpen`
+  with `log_out_other`, end the local session and start a GDP one.
 
 ## Veil
 
@@ -68,14 +73,73 @@ Limitations section.
   Windows drive list and hidden attribute are compiled (MinGW), not run;
   macOS's `UF_HIDDEN` and `/Volumes` not even compiled.
 
+## Windows host (ghostd.exe, shade.exe)
+
+- File transfer (`host/shade/session/files/`) is tested only with
+  shade started by hand, as the signed-in user, against
+  shade-probe: a 5 MiB upload (and a second one numbered), fetching an
+  Explorer copy (a folder's contents listed), and the viewer's copy
+  pasted in a real Explorer window through the clipboard helper.
+  Untested under the service: SYSTEM acting as the user through
+  `WTSQueryUserToken`, the helper started with `CreateProcessAsUserW` and
+  the user's environment, the Downloads folder of that token, a viewer
+  attached before sign-in. Untested with spectre: drag and drop, files
+  over 4 GiB, cancelling, a disconnect mid-paste, the lock screen or UAC
+  coming up during a paste, Win+V's history.
+- The clipboard helper doing all clipboard work (2026-12-18) is tested
+  against shade-probe by hand, and with spectre under the service for
+  copy and paste of files and text both ways. Untested: a copy made while
+  detached listed on reconnect, and the viewer's text sent before Windows
+  has signed the user in reaching the clipboard once the helper starts,
+  and a helper's read timing out (its late answer dropped by request
+  number, the next read served).
+- Shared folders as redirected drives (`host/shade/session/drives/`,
+  RDPDR through ghost-wrds) are tested against rdpdr.sys by hand: the
+  handshake (unframed, one PDU a message), a drive taken, opened as
+  `\\tsclient\Home` and listed in This PC, for a new session and a
+  reconnected one, two users at once. Untested: reads of large files,
+  thumbnails, a share taken back with files open, a viewer leaving (its
+  This PC entry going), Explorer restarting later, and the disconnect
+  IOCTL.
+- Rate control and FEC (`host/shade/session/rate/`) are tested only
+  against shade-probe over loopback, with loss made in the probe: the
+  parity adapting and repair keyframes spaced by profile. Untested: the
+  bitrate's response to a real congested or lossy link (no netem on
+  Windows; a Linux client through netem, or clumsy), the frame gate
+  skipping frames, pacing from spectre's frame trains, an `AUTO` link
+  reclassified, and any of it with spectre.
+- Support reports (`shade --report`) are tested only with
+  shade started by hand as the same user; untested under the
+  service (a SYSTEM pipe server, the user's report connecting to it) and
+  with spectre's DiagnosticsReport.
+- `DesktopState.idle_inhibited` reads the machine's execution state, so
+  any session's video keeps every viewer's display awake. Per session
+  needs the power requests' processes: `powercfg /requests`'s source
+  (`CallNtPowerInformation(GetPowerRequestList)`) is undocumented.
+- ghostd.exe's pre-authentication limits (`preauth`: MaxStartups,
+  PerSourcePenalties) are tested in `cargo test` (a wrong password
+  on a login Veil relays penalises the client's address, whose next
+  login is refused) and against the installed service (five wrong
+  passwords from one address, then its next connection refused before
+  the handshake). Untested: MaxStartups' drops and QUIC Retry under a
+  flood.
+- Joining Veil (`ghostd join`, `service/src/broker.rs`) is tested against
+  a stand-in for Veil in `cargo test` only (join, hello, snapshot, a
+  relayed login refused, leave), not against a real veild, through
+  Veil's gateway, or with a login that starts a session. A console
+  login's `LocalLoginTakeover` (shade's `SessionEnding` with
+  `ENDED_BY_LOCAL_LOGIN`) is unit-tested only.
+- Frame rates above 60 Hz need ghost-idd to offer modes at the viewer's
+  rate (it gets the rate in `IOCTL_GHOST_IDD_SET_SIZE` and ignores it),
+  and a hardware encoder to keep up.
+
 ## Client
 
 - FEC (gdp-spec.md §9.7) has run on the netem harness only, on x86 with
   AVX2 at both ends. Untested: a real Wi-Fi or mobile link, the SSSE3
   and scalar paths outside the unit tests, NEON on an arm64 client (a
-  Mac, a Raspberry Pi Wisp image), MSVC's CPUID path (not compiled yet),
-  and the policy's constants (the per-profile floors, the 3x gain, 64
-  slices per block) beyond the harness's four lossy profiles.
+  Mac, a Raspberry Pi Wisp image), and the policy's constants (the
+  per-profile floors, the 3x gain, 64 slices per block) beyond the harness's four lossy profiles.
 
 - Security keys (gdp-spec.md §8.7, ADR 0015) are tested end to end on
   Linux only (a YubiKey 5: a browser sign-in in a session on another

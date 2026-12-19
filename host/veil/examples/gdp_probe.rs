@@ -141,7 +141,7 @@ async fn login(
             }
             Some(Msg::SessionList(list)) => {
                 println!("probe: {} session types, {} running", list.available_types.len(), list.sessions.len());
-                let open = SessionOpen { session_type: session_type.clone().unwrap_or_default() };
+                let open = SessionOpen { session_type: session_type.clone().unwrap_or_default(), log_out_other: false };
                 write_frame(&mut send, &LobbyEnvelope { msg: Some(Msg::SessionOpen(open)) }).await?;
             }
             Some(Msg::Redirect(r)) => break r,

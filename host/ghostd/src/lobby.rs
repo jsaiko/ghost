@@ -332,6 +332,9 @@ async fn run_lobby(
                         last_active_unix: entry.last_seen,
                         session_type: entry.session_type.clone(),
                         viewer_attached: entry.viewer_attached,
+                        // ghostd refuses a login at the console instead
+                        // (LOCAL_SESSION_ACTIVE); see TODO.md.
+                        other_protocol: String::new(),
                     })
                     .collect(),
                 available_types: available
