@@ -109,10 +109,12 @@ Limitations section.
   needs the power requests' processes: `powercfg /requests`'s source
   (`CallNtPowerInformation(GetPowerRequestList)`) is undocumented.
 - ghostd.exe's pre-authentication limits (`preauth`: MaxStartups,
-  PerSourcePenalties) are tested only in `cargo test`: a wrong password
+  PerSourcePenalties) are tested in `cargo test` (a wrong password
   on a login Veil relays penalises the client's address, whose next
-  login is refused. Untested: direct connections refused before the
-  handshake, MaxStartups' drops and QUIC Retry under a flood.
+  login is refused) and against the installed service (five wrong
+  passwords from one address, then its next connection refused before
+  the handshake). Untested: MaxStartups' drops and QUIC Retry under a
+  flood.
 - Joining Veil (`ghostd join`, `service/src/broker.rs`) is tested against
   a stand-in for Veil in `cargo test` only (join, hello, snapshot, a
   relayed login refused, leave), not against a real veild, through
