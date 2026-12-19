@@ -391,12 +391,24 @@ impl RdpDr {
         connect[0x18] = 1;
         connect[0x24..0x28].copy_from_slice(&RDPDR_ENABLEMENT.to_le_bytes());
         connect[0x28..0x30].copy_from_slice(&(server.0 as u64).to_le_bytes());
-        let Some(instance_id) = token.run(|| ioctl(device.raw(), IOCTL_RDPDR_CONNECT, &connect)) else {
-            let error = unsafe { GetLastError() };
-            return Err(format!("rdpdr.sys refused to connect session {session_id} (error {error})"));
+        let connect_once = || {
+            token.run(|| ioctl(device.raw(), IOCTL_RDPDR_CONNECT, &connect)).ok_or_else(|| {
+                let error = unsafe { GetLastError() };
+                format!("rdpdr.sys refused to connect session {session_id} (error {error})")
+            })
         };
         // The IOCTL succeeds whenever the minirdr runs; whether the session
         // connected shows only in the instance it hands back.
+        let mut instance_id = connect_once()?;
+        if instance_id == 0 {
+            // rdpdr.sys still has the session from an earlier connect that
+            // was never disconnected (its process killed), and connects an
+            // id once: disconnect that, and connect again. The instance is
+            // the all-ones every connect hands back.
+            tracing::info!("rdpdr.sys could not connect session {session_id}; disconnecting it there and trying again");
+            token.run(|| ioctl(device.raw(), IOCTL_RDPDR_DISCONNECT, &disconnect_input(session_id, u64::MAX)));
+            instance_id = connect_once()?;
+        }
         if instance_id == 0 {
             return Err(format!("rdpdr.sys could not connect session {session_id}"));
         }
@@ -427,10 +439,7 @@ impl Drop for RdpDr {
     fn drop(&mut self) {
         // As the providers do, tell rdpdr.sys the session's channel is
         // going. Best-effort: the session may be gone already.
-        let mut disconnect = [0u8; 0x20];
-        disconnect[0x00..0x04].copy_from_slice(&self.session_id.to_le_bytes());
-        disconnect[0x10..0x18].copy_from_slice(&self.instance_id.to_le_bytes());
-        disconnect[0x18] = 1;
+        let disconnect = disconnect_input(self.session_id, self.instance_id);
         let done = TermServiceToken::open(self.termservice)
             .ok()
             .and_then(|token| token.run(|| ioctl(self.device.raw(), IOCTL_RDPDR_DISCONNECT, &disconnect)));
@@ -442,6 +451,16 @@ impl Drop for RdpDr {
             );
         }
     }
+}
+
+/// The disconnect IOCTL's input for `session_id`'s connect that handed
+/// back `instance_id`.
+fn disconnect_input(session_id: u32, instance_id: u64) -> [u8; 0x20] {
+    let mut disconnect = [0u8; 0x20];
+    disconnect[0x00..0x04].copy_from_slice(&session_id.to_le_bytes());
+    disconnect[0x10..0x18].copy_from_slice(&instance_id.to_le_bytes());
+    disconnect[0x18] = 1;
+    disconnect
 }
 
 /// A connected pipe pair for a channel, (server end, client end): message
