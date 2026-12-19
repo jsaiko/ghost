@@ -138,6 +138,72 @@ KeyCode lookup(uint32_t usage) {
 	}
 }
 
+// Whether a held key repeats: not the modifiers, the locks, or keys whose
+// press toggles or does something once (Pause, Print Screen, Power,
+// Mute, the IME's mode keys).
+bool repeats(uint32_t usage) {
+	if (usage >= 0xe0 && usage <= 0xe7) {
+		return false;
+	}
+	switch (usage) {
+	case 0x39: // Caps Lock
+	case 0x46: // Print Screen
+	case 0x47: // Scroll Lock
+	case 0x48: // Pause
+	case 0x53: // Num Lock
+	case 0x66: // Power
+	case 0x7f: // Mute
+	case 0x88: // Katakana/Hiragana
+	case 0x8a: // Henkan
+	case 0x8b: // Muhenkan
+	case 0x90: // Hangul/English
+	case 0x91: // Hanja
+		return false;
+	default:
+		return true;
+	}
+}
+
+// The session's keyboard delay and repeat rate (Control Panel's Keyboard
+// settings): SPI_GETKEYBOARDDELAY's 0..3 is 250..1000 ms, and
+// SPI_GETKEYBOARDSPEED's 0..31 is about 2.5..30 repeats a second.
+std::chrono::milliseconds keyboard_delay() {
+	int delay = 1;
+	if (!SystemParametersInfoW(SPI_GETKEYBOARDDELAY, 0, &delay, 0) || delay < 0 || delay > 3) {
+		delay = 1;
+	}
+	return std::chrono::milliseconds(250 * (delay + 1));
+}
+
+std::chrono::steady_clock::duration keyboard_period() {
+	DWORD speed = 31;
+	if (!SystemParametersInfoW(SPI_GETKEYBOARDSPEED, 0, &speed, 0) || speed > 31) {
+		speed = 31;
+	}
+	double hz = 2.5 + speed * (30.0 - 2.5) / 31;
+	return std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(1 / hz));
+}
+
+// The SendInput event for a key's press or release.
+INPUT key_input(const KeyCode &code, bool pressed) {
+	INPUT in{};
+	in.type = INPUT_KEYBOARD;
+	if (code.vk) {
+		in.ki.wVk = code.vk;
+		in.ki.wScan = (WORD)MapVirtualKeyW(code.vk, MAPVK_VK_TO_VSC);
+	} else {
+		in.ki.wScan = code.scan;
+		in.ki.dwFlags |= KEYEVENTF_SCANCODE;
+	}
+	if (code.extended) {
+		in.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+	}
+	if (!pressed) {
+		in.ki.dwFlags |= KEYEVENTF_KEYUP;
+	}
+	return in;
+}
+
 // Linux input-event-codes.h buttons, as the wire names them.
 constexpr uint32_t kBtnLeft = 0x110;
 constexpr uint32_t kBtnRight = 0x111;
@@ -225,6 +291,14 @@ MOUSE_INPUT_DATA to_mouse_data(const MOUSEINPUT &mi) {
 } // namespace
 
 InputInjector::~InputInjector() {
+	{
+		std::lock_guard<std::mutex> lock(keys_mutex_);
+		stopping_ = true;
+	}
+	repeat_cv_.notify_all();
+	if (repeat_thread_.joinable()) {
+		repeat_thread_.join();
+	}
 	set_devices(nullptr, nullptr);
 }
 
@@ -290,27 +364,53 @@ void InputInjector::key(uint32_t hid_usage, bool pressed) {
 		SHADE_LOG_DEBUG("no Windows key for HID usage 0x%02x", hid_usage);
 		return;
 	}
+	std::lock_guard<std::mutex> lock(keys_mutex_);
 	if (pressed) {
 		keys_down_.insert(hid_usage);
 	} else if (!keys_down_.erase(hid_usage)) {
 		return; // never pressed here (pressed before this viewer attached)
 	}
-	INPUT in{};
-	in.type = INPUT_KEYBOARD;
-	if (code.vk) {
-		in.ki.wVk = code.vk;
-		in.ki.wScan = (WORD)MapVirtualKeyW(code.vk, MAPVK_VK_TO_VSC);
-	} else {
-		in.ki.wScan = code.scan;
-		in.ki.dwFlags |= KEYEVENTF_SCANCODE;
+	// As a keyboard does: the key pressed last repeats, a modifier pressed
+	// meanwhile leaves it repeating, and its release stops it.
+	if (pressed && repeats(hid_usage)) {
+		repeat_usage_ = hid_usage;
+		next_repeat_ = std::chrono::steady_clock::now() + keyboard_delay();
+		repeat_period_ = keyboard_period();
+		if (!repeat_thread_.joinable()) {
+			repeat_thread_ = std::thread([this] { repeat_loop(); });
+		}
+		repeat_cv_.notify_all();
+	} else if (!pressed && hid_usage == repeat_usage_) {
+		repeat_usage_ = 0;
+		repeat_cv_.notify_all();
 	}
-	if (code.extended) {
-		in.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
-	}
-	if (!pressed) {
-		in.ki.dwFlags |= KEYEVENTF_KEYUP;
-	}
+	INPUT in = key_input(code, pressed);
 	send(&in, 1);
+}
+
+void InputInjector::repeat_loop() {
+	std::unique_lock<std::mutex> lock(keys_mutex_);
+	while (!stopping_) {
+		if (!repeat_usage_) {
+			repeat_cv_.wait(lock);
+			continue;
+		}
+		if (repeat_cv_.wait_until(lock, next_repeat_) != std::cv_status::timeout) {
+			continue; // woken: stopping, released, or another key pressed
+		}
+		if (stopping_ || !repeat_usage_ || std::chrono::steady_clock::now() < next_repeat_) {
+			continue;
+		}
+		// Another press of the held key, as a keyboard repeats it.
+		INPUT in = key_input(lookup(repeat_usage_), true);
+		send(&in, 1);
+		next_repeat_ += repeat_period_;
+		// Fallen behind (a stall): carry on from now, not in a burst.
+		auto now = std::chrono::steady_clock::now();
+		if (next_repeat_ < now) {
+			next_repeat_ = now + repeat_period_;
+		}
+	}
 }
 
 void InputInjector::pointer_motion(double dx, double dy, bool absolute) {
@@ -414,7 +514,11 @@ void InputInjector::pointer_axis(double horizontal, double vertical) {
 }
 
 void InputInjector::release_all() {
-	std::set<uint32_t> keys = keys_down_;
+	std::set<uint32_t> keys;
+	{
+		std::lock_guard<std::mutex> lock(keys_mutex_);
+		keys = keys_down_;
+	}
 	for (uint32_t usage : keys) {
 		key(usage, false);
 	}
