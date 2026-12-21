@@ -5,8 +5,10 @@
 
 #include "common/log.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 
 extern "C" {
 #include <x264.h>
@@ -63,6 +65,13 @@ bool X264Encoder::open(int width, int height, int fps, uint32_t bitrate_bps, Yuv
 	p.b_repeat_headers = 1;
 	p.b_annexb = 1;
 	p.i_log_level = X264_LOG_WARNING;
+	// Sliced threads, a slice each: a frame takes as long as its slowest
+	// slice, and on a desktop the change is often in a few of them (a
+	// window dragged, text scrolled) while the rest are skipped at once.
+	// Twice as many slices as cores spreads that over more of them; each
+	// keeps at least 8 macroblock rows, as a slice edge costs prediction.
+	unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+	p.i_threads = std::clamp((int)hw * 2, 1, std::max(1, height / 16 / 8));
 	// Studio range, BT.709 primaries and sRGB transfer, with the matrix the
 	// session runs (gdp-spec.md §7.3), stated in the VUI for decoders that
 	// read it.
@@ -85,9 +94,10 @@ bool X264Encoder::open(int width, int height, int fps, uint32_t bitrate_bps, Yuv
 	fps_ = fps;
 	matrix_ = matrix;
 	pts_ = 0;
-	planes_.assign((size_t)width * height * 3 / 2, 0);
-	SHADE_LOG_INFO("x264: %dx%d at %d fps, %u kbit/s, %s", width, height, fps, bitrate_bps / 1000,
-		matrix == YuvMatrix::Bt709 ? "BT.709" : "BT.601");
+	x264_param_t used;
+	x264_encoder_parameters(enc_, &used);
+	SHADE_LOG_INFO("x264: %dx%d at %d fps, %u kbit/s, %s, %d %s threads", width, height, fps, bitrate_bps / 1000,
+		matrix == YuvMatrix::Bt709 ? "BT.709" : "BT.601", used.i_threads, used.b_sliced_threads ? "slice" : "frame");
 	return true;
 }
 
@@ -110,17 +120,16 @@ void X264Encoder::set_bitrate(uint32_t bitrate_bps) {
 	}
 }
 
-bool X264Encoder::encode(const uint8_t *bgra, int stride, bool force_keyframe, std::vector<uint8_t> *out,
-	bool *keyframe) {
+bool X264Encoder::encode(const uint8_t *i420, bool force_keyframe, std::vector<uint8_t> *out, bool *keyframe) {
 	out->clear();
 	*keyframe = false;
 	if (!enc_) {
 		return false;
 	}
-	uint8_t *y = planes_.data();
+	// x264 only reads the input picture.
+	uint8_t *y = const_cast<uint8_t *>(i420);
 	uint8_t *u = y + (size_t)width_ * height_;
 	uint8_t *v = u + (size_t)(width_ / 2) * (height_ / 2);
-	bgra_to_i420(bgra, stride, width_, height_, matrix_, y, width_, u, width_ / 2, v, width_ / 2);
 
 	x264_picture_t in;
 	x264_picture_init(&in);

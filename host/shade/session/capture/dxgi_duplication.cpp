@@ -8,6 +8,7 @@
 #include "session/capture/cursor_convert.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
@@ -21,9 +22,24 @@ constexpr int kPointerPollMs = 8;
 
 } // namespace
 
+DxgiDuplicationSource::~DxgiDuplicationSource() {
+	release_picture();
+}
+
+void DxgiDuplicationSource::release_picture() {
+	if (mapped_ >= 0) {
+		context_->Unmap(staging_[mapped_].Get(), 0);
+		mapped_ = -1;
+	}
+	pixels_ = nullptr;
+	pixels_stride_ = 0;
+}
+
 bool DxgiDuplicationSource::open(std::string *error) {
+	release_picture();
 	dup_.Reset();
-	staging_.Reset();
+	staging_[0].Reset();
+	staging_[1].Reset();
 	context_.Reset();
 	device_.Reset();
 
@@ -100,7 +116,6 @@ bool DxgiDuplicationSource::open(std::string *error) {
 		rect_ = c.desc.DesktopCoordinates;
 		width_ = rect_.right - rect_.left;
 		height_ = rect_.bottom - rect_.top;
-		image_.assign((size_t)width_ * height_ * 4, 0);
 		has_image_ = false;
 		damage_.clear();
 		damage_unknown_ = false;
@@ -159,7 +174,10 @@ FrameSource::Status DxgiDuplicationSource::capture(int timeout_ms, CaptureResult
 
 	if (info.LastPresentTime.QuadPart != 0 && resource) {
 		ComPtr<ID3D11Texture2D> texture;
+		auto start = std::chrono::steady_clock::now();
 		if (SUCCEEDED(resource.As(&texture)) && read_back(texture.Get())) {
+			readback_us_ = std::chrono::duration_cast<std::chrono::microseconds>(
+				std::chrono::steady_clock::now() - start).count();
 			result->new_image = true;
 			read_damage(info.TotalMetadataBufferSize);
 		}
@@ -193,10 +211,13 @@ bool DxgiDuplicationSource::read_back(ID3D11Texture2D *texture) {
 		SHADE_LOG_INFO("output is now %ux%u", desc.Width, desc.Height);
 		width_ = (int)desc.Width;
 		height_ = (int)desc.Height;
-		image_.assign((size_t)width_ * height_ * 4, 0);
-		staging_.Reset();
+		release_picture();
+		has_image_ = false;
+		staging_[0].Reset();
+		staging_[1].Reset();
 	}
-	if (!staging_) {
+	int next = mapped_ == 0 ? 1 : 0;
+	if (!staging_[next]) {
 		D3D11_TEXTURE2D_DESC sd = desc;
 		sd.Usage = D3D11_USAGE_STAGING;
 		sd.BindFlags = 0;
@@ -205,25 +226,25 @@ bool DxgiDuplicationSource::read_back(ID3D11Texture2D *texture) {
 		sd.MipLevels = 1;
 		sd.ArraySize = 1;
 		sd.SampleDesc.Count = 1;
-		HRESULT hr = device_->CreateTexture2D(&sd, nullptr, &staging_);
+		HRESULT hr = device_->CreateTexture2D(&sd, nullptr, &staging_[next]);
 		if (FAILED(hr)) {
 			SHADE_LOG_ERROR("cannot create the readback texture: %s", hresult_text(hr).c_str());
 			return false;
 		}
 	}
-	context_->CopyResource(staging_.Get(), texture);
+	context_->CopyResource(staging_[next].Get(), texture);
 	D3D11_MAPPED_SUBRESOURCE mapped;
-	HRESULT hr = context_->Map(staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+	HRESULT hr = context_->Map(staging_[next].Get(), 0, D3D11_MAP_READ, 0, &mapped);
 	if (FAILED(hr)) {
 		SHADE_LOG_ERROR("cannot map the readback texture: %s", hresult_text(hr).c_str());
 		return false;
 	}
-	const uint8_t *src = (const uint8_t *)mapped.pData;
-	size_t row = (size_t)width_ * 4;
-	for (int y = 0; y < height_; ++y) {
-		memcpy(image_.data() + y * row, src + (size_t)y * mapped.RowPitch, row);
-	}
-	context_->Unmap(staging_.Get(), 0);
+	// The picture is read where it was mapped, with no copy of 33 MB a
+	// frame at 4K; the previous one stays mapped until now.
+	release_picture();
+	mapped_ = next;
+	pixels_ = (const uint8_t *)mapped.pData;
+	pixels_stride_ = (int)mapped.RowPitch;
 	has_image_ = true;
 	return true;
 }

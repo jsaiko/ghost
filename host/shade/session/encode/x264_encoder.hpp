@@ -30,15 +30,19 @@ public:
 	bool is_open() const { return enc_ != nullptr; }
 	int width() const { return width_; }
 	int height() const { return height_; }
+	int fps() const { return fps_; }
+	YuvMatrix matrix() const { return matrix_; }
 
 	// Changes the target bitrate of the open encoder, from the next frame.
 	void set_bitrate(uint32_t bitrate_bps);
 
-	// Encodes one BGRA frame of the open size. `*out` is replaced with the
-	// access unit; `*keyframe` says whether it is an IDR. False on an
-	// encoder error. x264 may produce nothing for a frame, which never
-	// happens with this tuning but is reported as success with `out` empty.
-	bool encode(const uint8_t *bgra, int stride, bool force_keyframe, std::vector<uint8_t> *out, bool *keyframe);
+	// Encodes one I420 frame of the open size, tightly packed (bgra_to_i420
+	// with strides of width and width / 2), converted with the open matrix.
+	// `*out` is replaced with the access unit; `*keyframe` says whether it
+	// is an IDR. False on an encoder error. x264 may produce nothing for a
+	// frame, which never happens with this tuning but is reported as
+	// success with `out` empty.
+	bool encode(const uint8_t *i420, bool force_keyframe, std::vector<uint8_t> *out, bool *keyframe);
 
 private:
 	x264_t *enc_ = nullptr;
@@ -47,7 +51,6 @@ private:
 	int fps_ = 60;
 	YuvMatrix matrix_ = YuvMatrix::Bt601;
 	int64_t pts_ = 0;
-	std::vector<uint8_t> planes_; // I420, tightly packed
 };
 
 } // namespace shade

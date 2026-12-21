@@ -19,6 +19,7 @@ namespace shade {
 
 class DxgiDuplicationSource : public FrameSource {
 public:
+	~DxgiDuplicationSource() override;
 	const char *name() const override { return "dxgi-duplication"; }
 	bool open(std::string *error) override;
 	Status capture(int timeout_ms, CaptureResult *result) override;
@@ -27,6 +28,8 @@ public:
 private:
 	bool reports_damage() const override { return true; }
 	bool read_back(ID3D11Texture2D *texture);
+	// Unmaps the staging texture the picture is read from, if any.
+	void release_picture();
 	// The frame's move and dirty rects, into the damage.
 	void read_damage(UINT metadata_size);
 	void read_pointer_shape(UINT size);
@@ -34,7 +37,11 @@ private:
 	Microsoft::WRL::ComPtr<ID3D11Device> device_;
 	Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
 	Microsoft::WRL::ComPtr<IDXGIOutputDuplication> dup_;
-	Microsoft::WRL::ComPtr<ID3D11Texture2D> staging_;
+	// Two readback textures, taking turns: the picture is read straight
+	// from the one mapped (FrameSource::pixels_), until the next frame is
+	// copied into the other.
+	Microsoft::WRL::ComPtr<ID3D11Texture2D> staging_[2];
+	int mapped_ = -1; // which staging_ is mapped, -1 none
 	RECT rect_{};
 	std::vector<uint8_t> shape_buf_;
 	std::vector<uint8_t> metadata_buf_;

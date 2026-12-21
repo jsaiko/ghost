@@ -61,10 +61,12 @@ public:
 	// The latest picture, valid until the next capture().
 	int width() const { return width_; }
 	int height() const { return height_; }
-	int stride() const { return width_ * 4; }
-	const uint8_t *image() const { return image_.data(); }
+	int stride() const { return pixels_ ? pixels_stride_ : width_ * 4; }
+	const uint8_t *image() const { return pixels_ ? pixels_ : image_.data(); }
 	bool has_image() const { return has_image_; }
 	const CursorImage &cursor() const { return cursor_; }
+	// How long the latest new picture took to read back, for the stats.
+	int64_t readback_us() const { return readback_us_; }
 
 	// What was repainted since the last take_damage(), over every capture()
 	// in between, into `out`. False if that isn't known (GDI, or a frame
@@ -100,7 +102,12 @@ protected:
 	int width_ = 0;
 	int height_ = 0;
 	bool has_image_ = false;
+	// The picture: image_, tightly packed, unless pixels_ points at one
+	// the source holds elsewhere (a mapped texture), pixels_stride_ apart.
 	std::vector<uint8_t> image_;
+	const uint8_t *pixels_ = nullptr;
+	int pixels_stride_ = 0;
+	int64_t readback_us_ = 0;
 	CursorImage cursor_;
 	std::vector<DamageRect> damage_;
 	// Set until the next take_damage() when a frame's damage is unknown.

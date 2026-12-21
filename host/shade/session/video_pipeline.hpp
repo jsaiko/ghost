@@ -1,11 +1,16 @@
 // SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
-// Capture and encode, on a thread of their own so the network loop never
+// Capture and encode, on threads of their own so the network loop never
 // waits on either. While a viewer is attached it captures the output,
 // encodes a frame whenever the desktop changed (at most the frame rate),
 // and queues encoded frames and pointer updates for the network thread,
 // which sends them. With no viewer it captures nothing.
+//
+// The pipeline thread captures a frame and converts it to I420 while the
+// encoder thread runs x264 on the one before, so a frame costs the longer
+// of the two rather than their sum. One frame is in the encoder at most:
+// the next is handed over once it's done.
 //
 // With lossless refinement (refine/refiner.hpp) every frame's access unit
 // goes out in the refinement container with that frame's tile layer, and
@@ -118,8 +123,32 @@ private:
 	// Fallen back to GDI, tries Desktop Duplication again: it was only
 	// unavailable for a moment (a desktop switch, a display not there yet).
 	void retry_duplication();
-	void push(PipelineEvent &&ev);
+	// Queues `ev` for the viewer, unless it was made for an earlier one
+	// (`epoch`, epoch_ when it was made; 0 the current one).
+	void push(PipelineEvent &&ev, uint64_t epoch = 0);
+	// Converts the picture and hands it to the encoder thread.
 	void encode_and_push(bool force_keyframe);
+	// What the encoder thread is handed: one frame, converted.
+	struct EncodeJob {
+		std::vector<uint8_t> i420; // tightly packed
+		int width = 0;
+		int height = 0;
+		int fps = 60;
+		YuvMatrix matrix = YuvMatrix::Bt601;
+		uint32_t bitrate_bps = 0;
+		bool force_keyframe = false;
+		bool refine = false;
+		int64_t capture_us = 0;
+		uint64_t epoch = 0;
+	};
+	void encode_thread();
+	// Encodes `job`, wraps it with the refiner's layer and queues it.
+	void encode_job(const EncodeJob &job);
+	// Waits until the encoder thread has queued the frame it was handed.
+	void wait_encoder_idle();
+	// Waits until the pipeline has built the layer of the frame handed.
+	void wait_layer_built();
+	bool encoder_idle();
 	// Applies the network thread's pause and loss requests to refiner_.
 	void apply_refine_requests();
 	// An idle-pump tick: the tiles now due, as a layer-only payload.
@@ -130,12 +159,21 @@ private:
 
 	Config config_;
 	std::unique_ptr<FrameSource> source_;
+	// Encoder thread only.
 	X264Encoder encoder_;
-	// Pipeline thread only.
+	uint32_t applied_bitrate_ = 0;
+	std::vector<uint8_t> encoded_;
+	// The pipeline thread builds a frame's layer, the encoder thread wraps
+	// it; refine_mutex_ guards both, and the pipeline builds the next only
+	// once the encoder is idle, so each layer goes out with its own frame.
+	std::mutex refine_mutex_;
 	Refiner refiner_;
+	uint64_t next_seq_ = 0;
+	// Pipeline thread only, but for refine_, which it changes only while
+	// the encoder is idle.
 	bool refine_ = false;
 	int network_profile_ = 0;
-	uint64_t next_seq_ = 0;
+	uint64_t run_epoch_ = 0; // epoch_ as the pipeline last read it
 	// source_'s picture is exactly the frame last encoded, at refiner_'s size.
 	bool pump_valid_ = false;
 	int64_t next_pump_us_ = 0;
@@ -146,7 +184,6 @@ private:
 	std::atomic<bool> running_{false};
 	std::atomic<bool> keyframe_requested_{false};
 	std::atomic<uint32_t> bitrate_bps_{0};
-	uint32_t applied_bitrate_ = 0;
 	std::atomic<int> fps_requested_{0}; // 0: Config::fps
 	std::atomic<bool> send_allowed_{true};
 	std::atomic<uint32_t> frames_skipped_{0};
@@ -160,6 +197,7 @@ private:
 	std::condition_variable wake_;
 	bool active_ = false;
 	bool activated_ = false; // set_active(true) not yet acted on
+	uint64_t epoch_ = 1;      // which viewer: one more with every set_active()
 	ViewerTerms terms_;
 	// Refinement requests from the network thread, for the pipeline's.
 	int pause_request_ = -1; // -1 none, else the paused state asked for
@@ -173,7 +211,39 @@ private:
 	std::string source_name_ = "none";
 
 	HANDLE event_ = nullptr;
-	std::vector<uint8_t> encoded_;
+
+	// The encoder thread and its hand-over, guarded by encode_mutex_. The
+	// pipeline converts into jobs_[next_job_] while the encoder may still
+	// read the other.
+	std::thread encode_thread_;
+	std::mutex encode_mutex_;
+	std::condition_variable encode_wake_;
+	std::condition_variable encode_done_;
+	EncodeJob jobs_[2];
+	int next_job_ = 0;           // pipeline thread only
+	EncodeJob *handed_ = nullptr; // a job not yet taken
+	bool encoding_ = false;       // a job handed over and not yet queued
+	bool layer_pending_ = false;  // its refinement layer not yet built
+	std::condition_variable layer_built_;
+	bool encode_stop_ = false;
+
+	// Where a frame's time goes, logged every kStatsIntervalUs while a
+	// viewer is attached: totals since the last line.
+	struct Stats {
+		uint32_t images = 0;   // new pictures captured
+		uint32_t gated = 0;    // frames due but held back by the gate
+		uint32_t handed = 0;   // frames handed to the encoder
+		int64_t readback_us = 0;
+		int64_t convert_us = 0;
+		int64_t wait_us = 0;   // waiting for the encoder to finish the last
+		int64_t layer_us = 0;  // building refinement layers, beside x264
+	};
+	void log_stats(int64_t now_us);
+	Stats stats_;              // pipeline thread only
+	int64_t stats_since_us_ = 0;
+	std::atomic<uint32_t> stat_encoded_{0};
+	std::atomic<int64_t> stat_x264_us_{0};
+	std::atomic<uint64_t> stat_bytes_{0};
 };
 
 } // namespace shade

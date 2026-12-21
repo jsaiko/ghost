@@ -29,6 +29,8 @@ constexpr int64_t kPumpIntervalUs = 16'667;
 // backlog drains on the transport's schedule, and a few ms past that is
 // noise next to the backlog limit (tens of ms) that closed the gate.
 constexpr int64_t kGatePollUs = 4'000;
+// How often the pipeline logs where a frame's time goes.
+constexpr int64_t kStatsIntervalUs = 5'000'000;
 
 } // namespace
 
@@ -99,6 +101,8 @@ bool VideoPipeline::start(const Config &config, std::string *error) {
 	}
 	event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 	running_ = true;
+	encode_stop_ = false;
+	encode_thread_ = std::thread(&VideoPipeline::encode_thread, this);
 	thread_ = std::thread(&VideoPipeline::run, this);
 	return true;
 }
@@ -111,6 +115,12 @@ void VideoPipeline::stop() {
 			wake_.notify_all();
 		}
 		thread_.join();
+		{
+			std::lock_guard<std::mutex> lock(encode_mutex_);
+			encode_stop_ = true;
+		}
+		encode_wake_.notify_all();
+		encode_thread_.join();
 	}
 	encoder_.close();
 	source_.reset();
@@ -125,6 +135,7 @@ void VideoPipeline::set_active(bool active, const ViewerTerms &terms) {
 	active_ = active;
 	terms_ = terms;
 	activated_ = active;
+	epoch_++;
 	// A new viewer starts unpaused, with nothing lost (§7.8).
 	pause_request_ = -1;
 	profile_request_ = -1;
@@ -170,6 +181,12 @@ void VideoPipeline::apply_refine_requests() {
 	if (!refine_) {
 		return;
 	}
+	if (pause >= 0) {
+		// Not between a frame's layer and its wrapping: the pause decides
+		// what the next payload carries.
+		wait_encoder_idle();
+	}
+	std::lock_guard<std::mutex> lock(refine_mutex_);
 	if (profile >= 0 && refiner_.is_open()) {
 		refiner_.set_policy(Refiner::policy_for(profile));
 	}
@@ -211,12 +228,12 @@ bool VideoPipeline::pop(PipelineEvent *out) {
 	return true;
 }
 
-void VideoPipeline::push(PipelineEvent &&ev) {
+void VideoPipeline::push(PipelineEvent &&ev, uint64_t epoch) {
 	bool dropped = false;
 	uint64_t dropped_seq = 0;
 	{
 		std::lock_guard<std::mutex> lock(mutex_);
-		if (!active_) {
+		if (!active_ || (epoch != 0 && epoch != epoch_)) {
 			return;
 		}
 		if (ev.kind == PipelineEvent::Kind::kVideo) {
@@ -237,7 +254,9 @@ void VideoPipeline::push(PipelineEvent &&ev) {
 		queue_.push_back(std::move(ev));
 	}
 	SetEvent(event_);
+	// refine_ changes only while the encoder thread is idle.
 	if (dropped && refine_) {
+		std::lock_guard<std::mutex> lock(refine_mutex_);
 		refiner_.frames_lost({dropped_seq}, false); // its layer never reached the viewer
 	}
 }
@@ -254,64 +273,171 @@ void VideoPipeline::encode_and_push(bool force_keyframe) {
 		out_rect_ = source_->output_rect();
 	}
 	uint32_t bitrate = bitrate_bps_;
-	if (!encoder_.is_open() || encoder_.width() != w || encoder_.height() != h) {
-		if (!encoder_.open(w, h, config_.fps, bitrate, matrix)) {
-			return;
-		}
-		applied_bitrate_ = bitrate;
-		force_keyframe = true;
-	} else if (bitrate != applied_bitrate_) {
-		encoder_.set_bitrate(bitrate);
-		applied_bitrate_ = bitrate;
-	}
+	int64_t capture_us = (int64_t)gdp::monotonic_us();
+
+	// Converted while the encoder may still be busy with the frame before,
+	// into the job it isn't reading.
+	EncodeJob &job = jobs_[next_job_];
+	next_job_ ^= 1;
+	job.i420.resize((size_t)w * h * 3 / 2);
+	uint8_t *y = job.i420.data();
+	uint8_t *u = y + (size_t)w * h;
+	uint8_t *v = u + (size_t)(w / 2) * (h / 2);
+	bgra_to_i420(source_->image(), source_->stride(), w, h, matrix, y, w, u, w / 2, v, w / 2);
+	stats_.convert_us += (int64_t)gdp::monotonic_us() - capture_us;
+	job.width = w;
+	job.height = h;
+	job.fps = config_.fps;
+	job.matrix = matrix;
+	job.bitrate_bps = bitrate;
+	job.force_keyframe = force_keyframe;
+	job.refine = refine_;
+	job.capture_us = capture_us;
+	job.epoch = run_epoch_;
+
 	// What was repainted since the last frame, whether or not it's used: it
 	// mustn't run on into the next.
 	bool damage_known = source_->take_damage(&damage_);
-	if (refine_) {
-		if (!refiner_.is_open() || refiner_.width() != (uint32_t)w || refiner_.height() != (uint32_t)h) {
-			// A new viewer or a new size: a new grid, and a reset.
-			refiner_.open((uint32_t)w, (uint32_t)h, Refiner::policy_for(network_profile_), bitrate);
-		}
-		refiner_.set_bitrate(bitrate);
-		CpuTileSource tiles(source_->image(), (uint32_t)w, (uint32_t)h, (uint32_t)source_->stride());
-		refiner_.build(tiles, damage_known ? &damage_ : nullptr);
-		pump_valid_ = true;
+	// The frame before must be wrapped before this one's layer is built.
+	int64_t wait_start = (int64_t)gdp::monotonic_us();
+	wait_encoder_idle();
+	stats_.wait_us += (int64_t)gdp::monotonic_us() - wait_start;
+	stats_.handed++;
+	// x264 starts on the frame now; its layer is built meanwhile, and the
+	// encoder thread waits for it only to wrap the access unit.
+	{
+		std::lock_guard<std::mutex> lock(encode_mutex_);
+		handed_ = &job;
+		encoding_ = true;
+		layer_pending_ = refine_;
 	}
-	int64_t capture_us = (int64_t)gdp::monotonic_us();
+	encode_wake_.notify_one();
+	if (refine_) {
+		int64_t layer_start = (int64_t)gdp::monotonic_us();
+		{
+			std::lock_guard<std::mutex> lock(refine_mutex_);
+			if (!refiner_.is_open() || refiner_.width() != (uint32_t)w || refiner_.height() != (uint32_t)h) {
+				// A new viewer or a new size: a new grid, and a reset.
+				refiner_.open((uint32_t)w, (uint32_t)h, Refiner::policy_for(network_profile_), bitrate);
+			}
+			refiner_.set_bitrate(bitrate);
+			CpuTileSource tiles(source_->image(), (uint32_t)w, (uint32_t)h, (uint32_t)source_->stride());
+			refiner_.build(tiles, damage_known ? &damage_ : nullptr);
+		}
+		pump_valid_ = true;
+		stats_.layer_us += (int64_t)gdp::monotonic_us() - layer_start;
+		{
+			std::lock_guard<std::mutex> lock(encode_mutex_);
+			layer_pending_ = false;
+		}
+		layer_built_.notify_all();
+	}
+}
+
+void VideoPipeline::wait_layer_built() {
+	std::unique_lock<std::mutex> lock(encode_mutex_);
+	layer_built_.wait(lock, [&] { return !layer_pending_; });
+}
+
+void VideoPipeline::wait_encoder_idle() {
+	std::unique_lock<std::mutex> lock(encode_mutex_);
+	encode_done_.wait(lock, [&] { return !encoding_; });
+}
+
+bool VideoPipeline::encoder_idle() {
+	std::lock_guard<std::mutex> lock(encode_mutex_);
+	return !encoding_;
+}
+
+void VideoPipeline::encode_thread() {
+	for (;;) {
+		EncodeJob *job = nullptr;
+		{
+			std::unique_lock<std::mutex> lock(encode_mutex_);
+			encode_wake_.wait(lock, [&] { return encode_stop_ || handed_; });
+			if (encode_stop_) {
+				break;
+			}
+			std::swap(job, handed_);
+		}
+		encode_job(*job);
+		{
+			std::lock_guard<std::mutex> lock(encode_mutex_);
+			encoding_ = false;
+		}
+		encode_done_.notify_all();
+	}
+}
+
+void VideoPipeline::encode_job(const EncodeJob &job) {
+	auto drop = [&] {
+		if (job.refine) {
+			wait_layer_built();
+			std::lock_guard<std::mutex> lock(refine_mutex_);
+			refiner_.drop();
+		}
+	};
+	bool force_keyframe = job.force_keyframe;
+	if (!encoder_.is_open() || encoder_.width() != job.width || encoder_.height() != job.height ||
+		encoder_.fps() != job.fps || encoder_.matrix() != job.matrix) {
+		if (!encoder_.open(job.width, job.height, job.fps, job.bitrate_bps, job.matrix)) {
+			drop();
+			return;
+		}
+		applied_bitrate_ = job.bitrate_bps;
+		force_keyframe = true;
+	} else if (job.bitrate_bps != applied_bitrate_) {
+		encoder_.set_bitrate(job.bitrate_bps);
+		applied_bitrate_ = job.bitrate_bps;
+	}
 	bool keyframe = false;
-	if (!encoder_.encode(source_->image(), source_->stride(), force_keyframe, &encoded_, &keyframe)) {
-		refiner_.drop();
+	int64_t start = (int64_t)gdp::monotonic_us();
+	bool encoded = encoder_.encode(job.i420.data(), force_keyframe, &encoded_, &keyframe);
+	stat_x264_us_ += (int64_t)gdp::monotonic_us() - start;
+	stat_encoded_++;
+	stat_bytes_ += encoded_.size();
+	if (!encoded) {
+		drop();
 		encoder_.close();
 		return;
 	}
 	if (encoded_.empty()) {
-		refiner_.drop();
+		drop();
 		return;
 	}
 	PipelineEvent ev;
 	ev.kind = PipelineEvent::Kind::kVideo;
-	ev.seq = next_seq_++;
-	if (!refine_) {
-		ev.data = encoded_;
-	} else if (!refiner_.wrap(encoded_.data(), encoded_.size(), ev.seq, &ev.data)) {
-		return;
+	if (job.refine) {
+		wait_layer_built();
+	}
+	{
+		std::lock_guard<std::mutex> lock(refine_mutex_);
+		ev.seq = next_seq_++;
+		if (!job.refine) {
+			ev.data = encoded_;
+		} else if (!refiner_.wrap(encoded_.data(), encoded_.size(), ev.seq, &ev.data)) {
+			return;
+		}
 	}
 	ev.keyframe = keyframe;
-	ev.capture_us = capture_us;
-	ev.width = w;
-	ev.height = h;
-	push(std::move(ev));
+	ev.capture_us = job.capture_us;
+	ev.width = job.width;
+	ev.height = job.height;
+	push(std::move(ev), job.epoch);
 }
 
 void VideoPipeline::pump_refinement() {
 	PipelineEvent ev;
 	ev.kind = PipelineEvent::Kind::kVideo;
-	ev.seq = next_seq_;
-	CpuTileSource tiles(source_->image(), refiner_.width(), refiner_.height(), (uint32_t)source_->stride());
-	if (!refiner_.pump(tiles, ev.seq, &ev.data)) {
-		return;
+	{
+		std::lock_guard<std::mutex> lock(refine_mutex_);
+		ev.seq = next_seq_;
+		CpuTileSource tiles(source_->image(), refiner_.width(), refiner_.height(), (uint32_t)source_->stride());
+		if (!refiner_.pump(tiles, ev.seq, &ev.data)) {
+			return;
+		}
+		next_seq_++;
 	}
-	next_seq_++;
 	ev.layer_only = true;
 	ev.capture_us = (int64_t)gdp::monotonic_us();
 	ev.width = (int)refiner_.width();
@@ -336,26 +462,31 @@ void VideoPipeline::run() {
 			activated = activated_;
 			activated_ = false;
 			terms = terms_;
+			run_epoch_ = epoch_;
 		}
 
-		// The viewer's frame rate: the encoder reopens at it, with a keyframe.
+		// The viewer's frame rate: the encoder reopens at it (encode_job),
+		// with a keyframe.
 		if (int fps = fps_requested_.load(); fps > 0 && fps != config_.fps) {
 			config_.fps = fps;
-			encoder_.close();
 		}
 		if (activated) {
 			// A new viewer: its own refinement, started over at its first
-			// frame.
+			// frame. The last viewer's frame, if one is still encoding,
+			// isn't queued for it (push's epoch).
+			wait_encoder_idle();
 			refine_ = terms.refine;
 			network_profile_ = terms.network_profile;
-			refiner_ = Refiner{};
+			{
+				std::lock_guard<std::mutex> lock(refine_mutex_);
+				refiner_ = Refiner{};
+			}
 			refresh_requested_ = false;
 		}
 		if (activated || !source_) {
 			// A fresh source: Desktop Duplication's first frame is the whole
 			// desktop, which the new viewer's keyframe needs.
 			source_.reset();
-			encoder_.close();
 			std::string error;
 			if (!open_source(&error)) {
 				SHADE_LOG_ERROR("no capture source: %s", error.c_str());
@@ -389,7 +520,16 @@ void VideoPipeline::run() {
 			wait_ms = (int)std::max<int64_t>(1, (next_poll_us - now + 999) / 1000);
 			next_poll_us = std::max(next_poll_us, now) + interval_us;
 		}
-		bool pump_wanted = refine_ && pump_valid_ && !encode_wanted && refiner_.has_pending_work();
+		// The idle pump hands the refiner the frame last built, so not while
+		// that one is still being encoded and wrapped.
+		auto pump_has_work = [&] {
+			if (!refine_ || !pump_valid_ || !encoder_idle()) {
+				return false;
+			}
+			std::lock_guard<std::mutex> lock(refine_mutex_);
+			return refiner_.has_pending_work();
+		};
+		bool pump_wanted = !encode_wanted && pump_has_work();
 		if (pump_wanted) {
 			wait_ms = std::min(wait_ms, (int)std::max<int64_t>(0, (next_pump_us_ - now) / 1000));
 		}
@@ -431,6 +571,8 @@ void VideoPipeline::run() {
 			push(std::move(ev));
 		}
 		if (r.new_image) {
+			stats_.images++;
+			stats_.readback_us += source_->readback_us();
 			dirty = true;
 			forget_pump_frame(); // until it's encoded
 		}
@@ -446,6 +588,7 @@ void VideoPipeline::run() {
 			// keyframe or not, rather than queue it behind the backlog, and
 			// look again shortly. What changed meanwhile goes in the frame
 			// encoded once it drains (the damage accumulates).
+			stats_.gated++;
 			if (now >= next_skip_count_us_) {
 				frames_skipped_++;
 				next_skip_count_us_ = now + interval_us;
@@ -458,15 +601,40 @@ void VideoPipeline::run() {
 			dirty = false;
 			next_due_us = now + interval_us;
 			next_pump_us_ = now + kPumpIntervalUs;
-		} else if (refine_ && pump_valid_ && !dirty && now >= next_pump_us_ && refiner_.has_pending_work() &&
-				   send_allowed_) {
+		} else if (!dirty && now >= next_pump_us_ && send_allowed_ && pump_has_work()) {
 			// Still: nothing to encode, but tiles are settling -- not into a
 			// backed-up send queue, though.
 			pump_refinement();
 			next_pump_us_ = now + kPumpIntervalUs;
 		}
+		log_stats(now);
 	}
-	encoder_.close();
+	wait_encoder_idle();
+}
+
+void VideoPipeline::log_stats(int64_t now_us) {
+	if (stats_since_us_ == 0) {
+		stats_since_us_ = now_us;
+		return;
+	}
+	int64_t span_us = now_us - stats_since_us_;
+	if (span_us < kStatsIntervalUs) {
+		return;
+	}
+	uint32_t encoded = stat_encoded_.exchange(0);
+	int64_t x264_us = stat_x264_us_.exchange(0);
+	uint64_t bytes = stat_bytes_.exchange(0);
+	if (stats_.images || encoded) {
+		double secs = (double)span_us / 1e6;
+		auto avg_ms = [](int64_t total_us, uint32_t n) { return n ? (double)total_us / n / 1000.0 : 0.0; };
+		SHADE_LOG_INFO("video: %.1f captured/s, %.1f encoded/s (%.1f Mbit/s), %u gated; per frame: readback "
+					   "%.1f ms, convert %.1f ms, layer %.1f ms, waiting on x264 %.1f ms, x264 %.1f ms",
+			stats_.images / secs, encoded / secs, (double)bytes * 8 / secs / 1e6, stats_.gated,
+			avg_ms(stats_.readback_us, stats_.images), avg_ms(stats_.convert_us, stats_.handed),
+			avg_ms(stats_.layer_us, stats_.handed), avg_ms(stats_.wait_us, stats_.handed), avg_ms(x264_us, encoded));
+	}
+	stats_ = Stats{};
+	stats_since_us_ = now_us;
 }
 
 } // namespace shade

@@ -139,6 +139,11 @@ foreach(t rate_controller path_rate_estimator fec_controller)
   add_test(NAME shade_${t}_test COMMAND shade_${t}_test)
 endforeach()
 
+# BGRA to I420 (session/encode/color_convert.*), against the plain formula.
+add_executable(shade_color_convert_test tests/color_convert_test.cpp session/encode/color_convert.cpp)
+target_link_libraries(shade_color_convert_test PRIVATE shade_common)
+add_test(NAME shade_color_convert_test COMMAND shade_color_convert_test)
+
 # The viewer's copied files as Explorer's file descriptors want them
 # (session/files/client_file_tree.*), on their own.
 add_executable(shade_client_file_tree_test tests/client_file_tree_test.cpp session/files/client_file_tree.cpp)

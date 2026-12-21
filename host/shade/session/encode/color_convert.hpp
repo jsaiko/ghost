@@ -15,8 +15,9 @@ enum class YuvMatrix {
 	Bt709, // with "color" in effect
 };
 
-// `width` and `height` must be even. Rows run in parallel over a few
-// threads: at 1080p a single thread spends several milliseconds here.
+// `width` and `height` must be even. Eight pixels at a time with SSSE3,
+// and rows in parallel over a few threads kept for it: at 4K a single
+// scalar thread spends tens of milliseconds here.
 void bgra_to_i420(const uint8_t *bgra, int bgra_stride, int width, int height, YuvMatrix matrix, uint8_t *y,
 	int y_stride, uint8_t *u, int u_stride, uint8_t *v, int v_stride);
 
