@@ -213,6 +213,7 @@ void VideoPipeline::encode_and_push(bool force_keyframe) {
 void VideoPipeline::run() {
 	const int64_t interval_us = 1'000'000 / std::max(1, config_.fps);
 	int64_t next_due_us = 0;
+	int64_t next_poll_us = 0; // GDI only
 	bool dirty = false;
 
 	while (running_) {
@@ -252,11 +253,16 @@ void VideoPipeline::run() {
 		retry_duplication();
 
 		int64_t now = (int64_t)gdp::monotonic_us();
-		int wait_ms = dirty || keyframe_requested_ ? (int)std::max<int64_t>(0, (next_due_us - now) / 1000)
-												   : 50;
-		if (std::string(source_->name()) == "gdi") {
-			// GDI is polled: once per frame interval.
-			wait_ms = (int)std::max<int64_t>(1, (next_due_us - now) / 1000);
+		// Without an image yet there is nothing to encode, however overdue:
+		// wait for one, which ends the wait as soon as it's there.
+		bool pending = (dirty || keyframe_requested_) && source_->has_image();
+		int wait_ms = pending ? (int)std::max<int64_t>(0, (next_due_us - now) / 1000) : 50;
+		const bool polled = std::string(source_->name()) == "gdi";
+		if (polled) {
+			// GDI is polled: once per frame interval, whether or not the last
+			// poll found anything to encode.
+			wait_ms = (int)std::max<int64_t>(1, (next_poll_us - now + 999) / 1000);
+			next_poll_us = std::max(next_poll_us, now) + interval_us;
 		}
 
 		CaptureResult r;
@@ -301,7 +307,9 @@ void VideoPipeline::run() {
 
 		now = (int64_t)gdp::monotonic_us();
 		bool want_keyframe = keyframe_requested_;
-		if ((dirty || want_keyframe) && source_->has_image() && now >= next_due_us) {
+		// The polling already paces GDI; holding it to next_due_us as well
+		// would skip a poll's frame whenever the two drift apart.
+		if ((dirty || want_keyframe) && source_->has_image() && (polled || now >= next_due_us)) {
 			keyframe_requested_ = false;
 			encode_and_push(want_keyframe);
 			dirty = false;
