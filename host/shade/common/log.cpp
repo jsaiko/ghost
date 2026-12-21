@@ -9,7 +9,9 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <mutex>
+#include <string>
 
 namespace shade {
 
@@ -17,6 +19,9 @@ namespace {
 
 std::atomic<int> g_level{(int)LogLevel::Info};
 std::mutex g_write_mutex;
+// Guarded by g_write_mutex.
+std::deque<std::string> g_recent;
+size_t g_recent_bytes = 0;
 
 const char *base_name(const char *path) {
 	const char *base = path;
@@ -66,6 +71,22 @@ void log_write(LogLevel level, const char *file, int line, const char *fmt, ...)
 	std::lock_guard<std::mutex> lock(g_write_mutex);
 	fputs(out, stderr);
 	fflush(stderr);
+	g_recent.emplace_back(out);
+	g_recent_bytes += g_recent.back().size();
+	while (g_recent_bytes > kLogRecentBytes && g_recent.size() > 1) {
+		g_recent_bytes -= g_recent.front().size();
+		g_recent.pop_front();
+	}
+}
+
+std::string log_recent() {
+	std::lock_guard<std::mutex> lock(g_write_mutex);
+	std::string text;
+	text.reserve(g_recent_bytes);
+	for (const std::string &line : g_recent) {
+		text += line;
+	}
+	return text;
 }
 
 } // namespace shade

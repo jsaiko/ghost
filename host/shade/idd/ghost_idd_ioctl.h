@@ -19,11 +19,19 @@
 struct GhostIddSize {
     uint32_t width;
     uint32_t height;
-    uint32_t refresh_hz;  // 0: 60
+    uint32_t refresh_hz;     // 0: 60
+    uint32_t scale_percent;  // the monitor's DPI scale, 100-500; 0 keeps it, as
+                             // an older ghost-wrds's, without it, does.
 };
+
+// The shortest GhostIddSize the driver takes: an older ghost-wrds's, without
+// scale_percent.
+constexpr size_t kGhostIddSizeMinLength = 3 * sizeof(uint32_t);
 
 constexpr uint32_t kGhostIddMinSide = 320;
 constexpr uint32_t kGhostIddMaxSide = 8192;
+constexpr uint32_t kGhostIddMinScale = 100;
+constexpr uint32_t kGhostIddMaxScale = 500;
 
 inline bool ghost_idd_size_ok(uint32_t width, uint32_t height)
 {

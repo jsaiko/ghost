@@ -1,23 +1,23 @@
 // SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
-// The two rings between a GDP session's audio engine and shade-session,
-// each a section named for the Windows session, both made by shade-session
+// The two rings between a GDP session's audio engine and shade,
+// each a section named for the Windows session, both made by shade
 // (SYSTEM) for the audio engine (LocalService) to map:
 //
 // - Global\ghost-audio-<session id>: what the session's output device
 //   plays, 32-bit float, 48 kHz stereo. ghost-audio.dll, in the audio
 //   engine, writes each processing pass into it while the device plays;
-//   shade-session reads it.
+//   shade reads it.
 // - Global\ghost-mic-<session id>: the viewer's microphone, 32-bit float,
-//   48 kHz mono. shade-session writes what it decodes; ghost-audio.dll
+//   48 kHz mono. shade writes what it decodes; ghost-audio.dll
 //   reads it while the session's microphone records.
 //
 // The writer never waits: a reader that falls more than the ring behind
 // skips ahead. Both sides only ever move their own position; the frames
 // between read and write are the reader's.
 //
-// Shared by ghost-audio (system libraries only) and shade-session.
+// Shared by ghost-audio (system libraries only) and shade.
 #pragma once
 
 #include <atomic>

@@ -140,6 +140,9 @@ pub fn canonical(addr: SocketAddr) -> SocketAddr {
     SocketAddr::new(addr.ip().to_canonical(), addr.port())
 }
 
+// ring, as the rest of ghost uses; newer rustls deprecates it for lacking
+// post-quantum key exchange.
+#[allow(deprecated)]
 fn provider() -> Arc<CryptoProvider> {
     CryptoProvider::get_default().cloned().unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()))
 }

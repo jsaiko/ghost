@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
-// Small Win32 helpers every shade process uses: UTF-8 <-> UTF-16, error
-// text, the names a session reports about itself, and its input desktop.
+// Small Win32 helpers every C++ program of the Windows host uses: UTF-8
+// <-> UTF-16, error text, the names a session reports about itself, and
+// its input desktop.
 #pragma once
 
 #include <cstdint>

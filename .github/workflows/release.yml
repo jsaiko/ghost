@@ -5,12 +5,14 @@
 #   Fedora         make rpm    the same split (packaging/rpm/ghost.spec)
 #   Arch           make arch   the same split (packaging/arch/PKGBUILD)
 #   Windows        the client, a zip of spectre, spectre-qt and their DLLs
-#   macOS          the client, Spectre.app in a .dmg (packaging/macos/bundle.sh)
+#   Windows        the host, a zip of ghostd.exe, shade.exe, their DLLs and ghost-idd
+#   macOS         the client, Spectre.app in a .dmg (packaging/macos/bundle.sh)
 #
 # Each Linux package is built in a clean container of the release it is
 # for, from its declared build dependencies alone, as an ordinary user.
-# The tag must match the version in CMakeLists.txt, host/Cargo.toml and
-# debian/changelog (`make bump V=x.y.z` sets all three).
+# The tag must match the version in CMakeLists.txt, host/Cargo.toml,
+# host/shade/service/Cargo.toml and debian/changelog (`make bump V=x.y.z`
+# sets them all).
 #
 # Run by hand (workflow_dispatch) it builds everything and leaves the
 # packages as the run's artifacts, without a release. A run on main also
@@ -42,8 +44,9 @@ jobs:
           version=$(sed -n 's/^project(ghost VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
           deb=$(sed -n '1s/^ghost (\([^)]*\)).*/\1/p' debian/changelog)
           cargo=$(sed -n '/^\[workspace\.package\]/,/^\[/ s/^version = "\([^"]*\)"/\1/p' host/Cargo.toml)
-          if [ "$deb" != "$version" ] || [ "$cargo" != "$version" ]; then
-            echo "::error::CMakeLists.txt is at $version, debian/changelog at $deb, host/Cargo.toml at $cargo (make bump V=x.y.z sets all three)"
+          shade=$(sed -n '/^\[package\]/,/^\[/ s/^version = "\([^"]*\)"/\1/p' host/shade/service/Cargo.toml)
+          if [ "$deb" != "$version" ] || [ "$cargo" != "$version" ] || [ "$shade" != "$version" ]; then
+            echo "::error::CMakeLists.txt is at $version, debian/changelog at $deb, host/Cargo.toml at $cargo, host/shade/service/Cargo.toml at $shade (make bump V=x.y.z sets them all)"
             exit 1
           fi
           if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
@@ -235,6 +238,101 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
 
+  # The Windows host (host/shade/README.md): ghostd.exe from its own Cargo
+  # workspace, shade.exe and the drivers from CMake with the shade vcpkg
+  # manifest. `ghostd install` copies itself, shade.exe and every DLL
+  # beside shade.exe into Program Files, so the top of the zip is that
+  # set: the two programs, vcpkg's DLLs, ghost-wrds.dll, ghost-audio.dll
+  # and the MSVC runtime. ghost-idd goes in driver\, away from them, and
+  # unsigned: Windows takes it only from a publisher the host trusts
+  # (tools\idd-package.ps1 signs it for testing).
+  shade:
+    name: Windows host (.zip)
+    needs: version
+    runs-on: windows-2022
+    env:
+      PACKAGE: ghost-host-${{ needs.version.outputs.version }}-windows-x64
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up vcpkg
+        id: vcpkg
+        uses: ./.github/actions/setup-vcpkg
+        with:
+          key-prefix: vcpkg-windows-x64-shade
+          files-hash: ${{ hashFiles('packaging/windows/shade/vcpkg.json', 'packaging/windows/vcpkg-configuration.json', 'packaging/windows/ports/**') }}
+
+      # CMake fetches the WDK for ghost-idd here (pinned, from NuGet).
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
+          "-DVCPKG_MANIFEST_DIR=$env:GITHUB_WORKSPACE/packaging/windows/shade"
+          -DVCPKG_TARGET_TRIPLET=x64-windows-release
+          -DVCPKG_HOST_TRIPLET=x64-windows-release
+          -DGHOST_BUILD_SHADE=ON -DGHOST_BUILD_CLIENT=OFF -DGHOST_BUILD_LAUNCHER=OFF
+
+      - name: Save vcpkg binary cache
+        if: always() && steps.vcpkg.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .vcpkg-cache
+          key: ${{ steps.vcpkg.outputs.cache-key }}
+
+      - name: Build
+        run: cmake --build build
+
+      - name: ctest
+        run: ctest --test-dir build --output-on-failure -R "shade|wrds"
+
+      - name: Build ghostd.exe
+        working-directory: host/shade/service
+        run: |
+          cargo test --release --locked
+          if ($LASTEXITCODE) { throw "cargo test failed" }
+          cargo build --release --locked
+
+      - name: Package
+        run: |
+          $out = "dist/$env:PACKAGE"
+          New-Item -ItemType Directory -Force "$out/driver" | Out-Null
+          Copy-Item host/shade/service/target/release/ghostd.exe, build/bin/shade.exe $out
+          Copy-Item build/bin/*.dll $out -Exclude ghost-idd.dll
+          Copy-Item build/bin/ghost-idd.dll, build/bin/ghost-idd.inf "$out/driver"
+          Copy-Item "$env:VCToolsRedistDir/x64/Microsoft.VC143.CRT/*.dll" $out
+          Copy-Item COPYING "$out/COPYING.txt"
+          Compress-Archive -Path $out -DestinationPath "dist/$env:PACKAGE.zip"
+
+      # From the staged copy, away from build\bin and target\: a DLL the
+      # zip lacks fails here (0xC0000135) rather than on a host. shade
+      # without arguments prints its usage and exits 2 before it captures
+      # anything.
+      - name: Smoke test
+        run: |
+          & "dist/$env:PACKAGE/ghostd.exe" --help
+          if ($LASTEXITCODE -ne 0) { throw "ghostd.exe exited with $LASTEXITCODE" }
+          $usage = & "dist/$env:PACKAGE/shade.exe" 2>&1 | Out-String
+          $usage
+          if ($LASTEXITCODE -ne 2 -or $usage -notmatch '(?m)^usage: shade') { throw "shade.exe exited with $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: shade
+          path: dist/*.zip
+          if-no-files-found: error
+
   # The client, as the CI job builds it, bundled into a self-contained
   # Spectre.app by packaging/macos/bundle.sh. Signed ad hoc and not
   # notarized: Gatekeeper asks before the first start.
@@ -321,7 +419,7 @@ jobs:
   release:
     name: GitHub Release
     if: github.ref_type == 'tag'
-    needs: [version, deb, rpm, arch, windows, macos]
+    needs: [version, deb, rpm, arch, windows, shade, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write

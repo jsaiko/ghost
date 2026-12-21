@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! shade as a Windows service: `shade install`, `shade uninstall`, and the
-//! service itself (`shade service`, which only the Service Control Manager
+//! ghostd as a Windows service: `ghostd install`, `ghostd uninstall`, and the
+//! service itself (`ghostd service`, which only the Service Control Manager
 //! runs).
 //!
-//! install copies shade.exe, shade-session.exe and their DLLs into
+//! install copies ghostd.exe, shade.exe and their DLLs into
 //! %ProgramFiles%\ghost\shade -- a service running as LocalSystem must not
 //! run anything from a directory an ordinary user can write -- registers
 //! the service there (automatic start, restarted on failure), and opens
@@ -30,12 +30,12 @@ use windows_service::{define_windows_service, service_dispatcher};
 
 use crate::ServeArgs;
 
-pub const SERVICE_NAME: &str = "ghost-shade";
-const DISPLAY_NAME: &str = "ghost shade";
+pub const SERVICE_NAME: &str = "ghostd";
+const DISPLAY_NAME: &str = "ghostd (ghost Windows host)";
 const DESCRIPTION: &str = "Serves GDP remote desktop sessions (ghost) from this host.";
 
-const FIREWALL_LOBBY_RULE: &str = "ghost shade lobby";
-const FIREWALL_SESSIONS_RULE: &str = "ghost shade sessions";
+const FIREWALL_LOBBY_RULE: &str = "ghostd lobby";
+const FIREWALL_SESSIONS_RULE: &str = "ghostd sessions";
 
 /// %ProgramFiles%\ghost\shade: the installed programs.
 pub fn install_dir() -> PathBuf {
@@ -121,8 +121,8 @@ fn stop_and_wait(service: &windows_service::service::Service) -> Result<()> {
     Ok(())
 }
 
-/// The programs to install: shade.exe (this one), shade-session.exe, and
-/// the DLLs beside shade-session.exe.
+/// The programs to install: ghostd.exe (this one), shade.exe, and
+/// the DLLs beside shade.exe.
 fn files_to_install(session_exe: &Path) -> Result<Vec<PathBuf>> {
     let mut files = vec![std::env::current_exe()?, session_exe.to_path_buf()];
     let dir = session_exe.parent().ok_or_else(|| anyhow!("{} has no directory", session_exe.display()))?;
@@ -137,7 +137,8 @@ fn files_to_install(session_exe: &Path) -> Result<Vec<PathBuf>> {
 
 /// Copies `src` over `dst`. ghost-wrds.dll can't be overwritten while
 /// TermService has it loaded, but it can be renamed: the old file moves
-/// aside, and a later install deletes it once nothing has it loaded.
+/// aside, to be deleted at the next boot, or by a later install once
+/// nothing has it loaded.
 pub fn replace_file(src: &Path, dst: &Path) -> Result<()> {
     let name = dst.file_name().ok_or_else(|| anyhow!("{} has no file name", dst.display()))?.to_string_lossy().into_owned();
     if let Some(Ok(entries)) = dst.parent().map(std::fs::read_dir) {
@@ -153,11 +154,24 @@ pub fn replace_file(src: &Path, dst: &Path) -> Result<()> {
         Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
             let aside = dst.with_file_name(format!("{name}.old-{}", crate::sessions::now_unix()));
             std::fs::rename(dst, &aside).with_context(|| format!("moving {} aside", dst.display()))?;
+            delete_at_boot(&aside);
             std::fs::copy(src, dst).with_context(|| format!("copying {} to {}", src.display(), dst.display()))?;
             println!("{name} is in use; the new one takes effect when the program using it restarts");
             Ok(())
         }
         Err(e) => Err(e).with_context(|| format!("copying {} to {}", src.display(), dst.display())),
+    }
+}
+
+/// Has Windows delete `path` as it next starts (it can't be deleted
+/// while it is loaded). Best effort: a later install deletes it too.
+fn delete_at_boot(path: &Path) {
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: `wide` is NUL-terminated and outlives the call; a null new
+    // name asks for deletion.
+    if unsafe { MoveFileExW(wide.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) } == 0 {
+        tracing::debug!("cannot schedule {} for deletion at boot", path.display());
     }
 }
 
@@ -174,12 +188,12 @@ fn set_firewall(lobby_port: u16, session_ports: (u16, u16), dir: &Path) -> Resul
         // Absent is fine: it's being replaced.
         let _ = netsh(&["advfirewall", "firewall", "delete", "rule", &format!("name={name}")]);
     }
-    let shade = dir.join("shade.exe");
-    let session = dir.join("shade-session.exe");
+    let service = dir.join("ghostd.exe");
+    let session = dir.join("shade.exe");
     netsh(&[
         "advfirewall", "firewall", "add", "rule",
         &format!("name={FIREWALL_LOBBY_RULE}"), "dir=in", "action=allow", "protocol=UDP",
-        &format!("localport={lobby_port}"), &format!("program={}", shade.display()), "profile=domain,private",
+        &format!("localport={lobby_port}"), &format!("program={}", service.display()), "profile=domain,private",
     ])?;
     netsh(&[
         "advfirewall", "firewall", "add", "rule",
@@ -193,7 +207,7 @@ fn set_firewall(lobby_port: u16, session_ports: (u16, u16), dir: &Path) -> Resul
 pub fn install(args: &ServeArgs) -> Result<()> {
     let session_exe = match &args.session_exe {
         Some(p) => p.clone(),
-        None => std::env::current_exe()?.with_file_name("shade-session.exe"),
+        None => std::env::current_exe()?.with_file_name("shade.exe"),
     };
     if !session_exe.exists() {
         bail!("{} not found: build it, or name it with --session-exe", session_exe.display());
@@ -210,18 +224,18 @@ pub fn install(args: &ServeArgs) -> Result<()> {
         stop_and_wait(service)?;
     }
     // With the service stopped, anything still on the lobby port is
-    // something else -- a `shade serve` in a console, most likely -- and
+    // something else -- a `ghostd serve` in a console, most likely -- and
     // the service would fail to start behind it.
     // The service binds both families on one socket, so either taken stops it.
     if std::net::UdpSocket::bind(("::", args.port)).is_err() || std::net::UdpSocket::bind(("0.0.0.0", args.port)).is_err() {
-        bail!("UDP port {} is in use (a `shade serve` still running?); stop it first", args.port);
+        bail!("UDP port {} is in use (a `ghostd serve` still running?); stop it first", args.port);
     }
 
     let dir = install_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     for file in files_to_install(&session_exe)? {
         let target = dir.join(file.file_name().unwrap());
-        // Copying onto shade.exe itself when run from the install directory.
+        // Copying onto ghostd.exe itself when run from the install directory.
         if file.canonicalize().ok() == target.canonicalize().ok() {
             continue;
         }
@@ -240,7 +254,7 @@ pub fn install(args: &ServeArgs) -> Result<()> {
         service_type: ServiceType::OWN_PROCESS,
         start_type: ServiceStartType::AutoStart,
         error_control: ServiceErrorControl::Normal,
-        executable_path: dir.join("shade.exe"),
+        executable_path: dir.join("ghostd.exe"),
         launch_arguments: launch,
         dependencies: vec![],
         account_name: None, // LocalSystem
@@ -275,14 +289,14 @@ pub fn install(args: &ServeArgs) -> Result<()> {
     if service.query_status()?.current_state != ServiceState::Running {
         bail!(
             "the {SERVICE_NAME} service stopped right after starting; see {}",
-            state_dir().join("shade.log").display()
+            state_dir().join("ghostd.log").display()
         );
     }
     println!("started the {SERVICE_NAME} service");
     let cert = crate::cert::fingerprint_when_ready(&state_dir(), Duration::from_secs(10));
     match cert {
         Some(sha256) => println!("host certificate fingerprint: {sha256}"),
-        None => println!("the service has not written its certificate yet; see {}", state_dir().join("shade.log").display()),
+        None => println!("the service has not written its certificate yet; see {}", state_dir().join("ghostd.log").display()),
     }
     Ok(())
 }
@@ -325,7 +339,7 @@ define_windows_service!(ffi_service_main, service_main);
 pub fn run(args: ServeArgs) -> Result<()> {
     let _ = SERVE_ARGS.set(args);
     service_dispatcher::start(SERVICE_NAME, ffi_service_main)
-        .context("not started by the Service Control Manager (use `shade serve` to run in a console)")?;
+        .context("not started by the Service Control Manager (use `ghostd serve` to run in a console)")?;
     Ok(())
 }
 

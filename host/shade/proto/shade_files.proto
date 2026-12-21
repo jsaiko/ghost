@@ -1,0 +1,121 @@
+// SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
+// SPDX-License-Identifier: GPL-3.0-only
+
+// shade <-> its clipboard helper (shade -F, running as the
+// session's user), over two anonymous pipes the helper inherits. Frames are
+// a u32 LE length, then the message. Never leaves the host.
+//
+// The helper puts the viewer's copied files on the session's clipboard as
+// Explorer's virtual files, and reads them through shade when a
+// paste wants their bytes. Its requests are one at a time: it sends one
+// and waits for the answer before the next (every call Explorer makes into
+// the clipboard's object comes in on the helper's one COM thread).
+//
+// The helper runs as the user, so shade treats everything it sends
+// as the user's own say: it can ask only for the files of lists the viewer
+// sent, which are the user's anyway.
+//
+// It also does all of shade's other clipboard work: it watches the
+// clipboard and tells shade what each copy holds
+// (ClipboardChanged), and puts the viewer's text on it (SetText). SYSTEM
+// sees a filtered clipboard -- a copy made through OLE (Explorer's, the
+// helper's own offer) shows it nothing but the "DataObject" format -- and
+// the helper sees what the user's own programs do.
+syntax = "proto3";
+
+package shade.files;
+
+import "session.proto";  // libgdp/proto
+
+// shade -> helper.
+message ToHelper {
+  oneof msg {
+    Offer offer = 1;
+    Withdraw withdraw = 2;
+    ReadReply read = 3;
+    ListingReply listing = 4;
+    SetText set_text = 5;
+  }
+  // On a ReadReply or ListingReply: the request it answers.
+  uint64 request = 6;
+}
+
+// Put this list on the clipboard, in place of what is there.
+message Offer {
+  gdp.session.FileList list = 1;  // as the viewer sent it
+}
+
+// Take the offer off the clipboard if it is still there.
+message Withdraw {}
+
+// The answer to a Read: bytes, or the end of the file, or a failure.
+message ReadReply {
+  bytes data = 1;
+  bool end = 2;
+  bool failed = 3;
+}
+
+// The answer to a Listing.
+message ListingReply {
+  bool ok = 1;
+  repeated gdp.session.FileListing frames = 2;
+}
+
+// Put this text on the clipboard as CF_UNICODETEXT, in place of what is
+// there. No answer.
+message SetText {
+  string text = 1;  // UTF-8, LF line ends (the wire's form)
+}
+
+// helper -> shade.
+message FromHelper {
+  oneof msg {
+    Open open = 1;
+    Read read = 2;
+    Close close = 3;
+    Listing listing = 4;
+    ClipboardChanged clipboard_changed = 5;
+  }
+  // On a Read or a Listing: a number of the helper's, new for each, which
+  // the answer carries back. A request it stopped waiting for may still be
+  // answered; that answer is dropped.
+  uint64 request = 6;
+}
+
+// What the clipboard holds: sent once as the helper starts, and again
+// whenever a copy changes it (never twice in a row the same). No answer.
+message ClipboardChanged {
+  repeated string paths = 1;  // CF_HDROP, UTF-8, absolute
+  // CF_UNICODETEXT, UTF-8 with LF line ends; empty if there is none, or
+  // more than a clipboard message carries (gdp::kMaxClipboardBytes).
+  string text = 2;
+  // The helper's own offer of the viewer's files: nothing the user copied
+  // (paths and text are empty).
+  bool ours = 3;
+}
+
+// Starts reading entry `index` of list `list_id` from `offset`, as
+// `handle`, a number of the helper's. No answer.
+message Open {
+  uint64 handle = 1;
+  uint64 list_id = 2;
+  uint32 index = 3;
+  uint64 offset = 4;
+}
+
+// The next bytes of `handle`, at most `max`: answered with a ReadReply.
+message Read {
+  uint64 handle = 1;
+  uint32 max = 2;
+}
+
+// Done with `handle`; whatever is left of it is cancelled. No answer.
+message Close {
+  uint64 handle = 1;
+}
+
+// What is in folder `index` of list `list_id`: answered with a ListingReply.
+message Listing {
+  uint64 list_id = 1;
+  uint32 index = 2;
+}

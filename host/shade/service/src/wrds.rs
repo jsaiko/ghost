@@ -14,7 +14,9 @@
 use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
 use std::ptr;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -22,11 +24,31 @@ use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::sync::oneshot;
 use windows_service::service::ServiceAccess;
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
-use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_SUCCESS};
-use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY,
+    ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, GetLastError, LocalFree, SetLastError, HANDLE,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+};
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Pipes::{
+    CreateNamedPipeW, GetNamedPipeServerProcessId, PeekNamedPipe, SetNamedPipeHandleState, PIPE_READMODE_MESSAGE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
+};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCopyTreeW, RegCreateKeyExW, RegDeleteTreeW, RegOpenKeyExW, RegSetValueExW, HKEY,
     HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_READ, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+};
+use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+use windows_sys::Win32::Security::{
+    DuplicateTokenEx, RevertToSelf, SecurityImpersonation, TokenImpersonation, PSECURITY_DESCRIPTOR,
+    SECURITY_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, OpenProcessToken, SetThreadToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use zeroize::Zeroizing;
 
@@ -53,6 +75,22 @@ const AUDIO_LOG_DIR_SDDL: &str =
     "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;BU)(A;OICI;0x1301bf;;;LS)(A;OICI;0x1301bf;;;NS)";
 
 const MAX_FRAME: u32 = 64 * 1024;
+
+/// rdpdr.sys' device: a session's drive-redirection control. No \\.\ symlink
+/// exists for it, so it is opened through the object manager directly.
+const RDPDR_DEVICE: &str = r"\\?\GLOBALROOT\Device\RdpDr";
+/// The IOCTLs rdpdr.sys' device takes, as a session's device-redirection
+/// provider issues them (VMware's tsdrvdisvc, and umrdp.dll for Windows' own
+/// RDP): connect a session's channels, log the session on, disconnect it.
+const IOCTL_RDPDR_CONNECT: u32 = 0x38A803;
+const IOCTL_RDPDR_DISCONNECT: u32 = 0x38A807;
+const IOCTL_RDPDR_LOGON: u32 = 0x38A80B;
+/// What the connect IOCTL may redirect: tsdrvdisvc's default (7; its "CDR
+/// disabled" value is 0x10, from the fDisableCdm policy), and 0x200, no
+/// audio channel -- without it, DrSession::Connect wants an RDPSND channel
+/// handle too (+0x30), and fails the session without one, though the IOCTL
+/// still succeeds (DrOnSessionConnect returns the minirdr's status).
+const RDPDR_ENABLEMENT: u32 = 0x207;
 
 // --- Registration ---
 
@@ -147,7 +185,7 @@ pub fn is_registered() -> bool {
 /// class, and the GDP-Tcp WinStation, a copy of RDP-Tcp's settings with
 /// the provider as its protocol. TermService loads it when it next starts.
 /// `dll` names the DLL to install; by default it's the one beside this
-/// program, or the one `shade install` already put in place.
+/// program, or the one `ghostd install` already put in place.
 pub fn install(dll_src: Option<PathBuf>) -> Result<()> {
     let dir = service::install_dir();
     let dll = dir.join(DLL);
@@ -156,7 +194,7 @@ pub fn install(dll_src: Option<PathBuf>) -> Result<()> {
         None => [std::env::current_exe()?.with_file_name(DLL), dll.clone()]
             .into_iter()
             .find(|p| p.exists())
-            .ok_or_else(|| anyhow!("{DLL} not found beside shade.exe or in {}: name it with --dll", dir.display()))?,
+            .ok_or_else(|| anyhow!("{DLL} not found beside ghostd.exe or in {}: name it with --dll", dir.display()))?,
     };
     if !src.exists() {
         bail!("{} not found", src.display());
@@ -186,7 +224,7 @@ pub fn install(dll_src: Option<PathBuf>) -> Result<()> {
         bail!("cannot copy RDP-Tcp's settings (error {err})");
     }
     station.set_str("LoadableProtocol_Object", CLSID)?;
-    station.set_str("Comment", "ghost GDP sessions (shade)")?;
+    station.set_str("Comment", "ghost GDP sessions (ghostd)")?;
     station.set_str("WdName", "GDP")?;
     station.set_str("WdPrefix", "GDP")?;
     // Never bound: TermService leaves the network to a loadable protocol
@@ -195,7 +233,7 @@ pub fn install(dll_src: Option<PathBuf>) -> Result<()> {
     station.set_dword("PortNumber", 20491)?;
     station.set_dword("fEnableWinStation", 1)?;
     station.set_dword("fLogonDisabled", 0)?;
-    // The provider passes credentials shade.exe has checked: sign in with
+    // The provider passes credentials ghostd.exe has checked: sign in with
     // them rather than asking again.
     station.set_dword("fInheritAutoLogon", 1)?;
     station.set_dword("fPromptForPassword", 0)?;
@@ -259,6 +297,9 @@ pub enum Event {
     /// The session's keyboard and mouse (INPUT_DEVICES), right after
     /// SessionId.
     InputDevices(InputDevices),
+    /// A static virtual channel TermService opened (VIRTUAL_CHANNEL): its
+    /// name, and shade's end of it, a handle in TermService's process.
+    VirtualChannel { name: String, handle: u32 },
 }
 
 /// The control handles of a session's keyboard and mouse, in TermService's
@@ -275,10 +316,303 @@ impl InputDevices {
     }
 }
 
+/// A handle in this process, for what Link carries across tasks: raw
+/// handles are neither Send nor Sync, and these are only ever used through
+/// Windows calls. Closes on drop.
+pub struct OwnedHandle(usize);
+
+unsafe impl Send for OwnedHandle {}
+unsafe impl Sync for OwnedHandle {}
+
+impl OwnedHandle {
+    fn raw(&self) -> HANDLE {
+        self.0 as HANDLE
+    }
+
+    /// The handle's value in this process.
+    pub fn value(&self) -> u32 {
+        self.0 as u32
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe { CloseHandle(self.0 as HANDLE) };
+        }
+    }
+}
+
+/// A session's RDPDR channel, registered with rdpdr.sys: a pipe of this
+/// process, whose server end the driver reads and writes as Windows' side
+/// of [MS-RDPEFS], and whose client end shade gets, to play the RDP
+/// client's. TermService doesn't register a provider's channel (only
+/// umrdp.dll, for Windows' own RDP, talks to rdpdr.sys), so the provider
+/// must, as Horizon's tsdrvdisvc does. Dropping it disconnects the session
+/// from rdpdr.sys.
+struct RdpDr {
+    termservice: u32,
+    device: OwnedHandle,
+    /// Held open while registered: rdpdr.sys references its file object.
+    #[allow(dead_code)]
+    server: OwnedHandle,
+    client: Arc<OwnedHandle>,
+    session_id: u32,
+    instance_id: u64,
+    logged_on: bool,
+}
+
+impl RdpDr {
+    /// Makes the pipe and connects `session_id` to rdpdr.sys with its
+    /// server end. Err says why, as a line for the log.
+    fn connect(termservice: u32, session_id: u32) -> Result<RdpDr, String> {
+        let (server, client) = channel_pipe()?;
+        let open = unsafe {
+            CreateFileW(
+                wide(RDPDR_DEVICE).as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                ptr::null_mut(),
+            )
+        };
+        if open as isize == -1 {
+            return Err(format!("cannot open rdpdr.sys (error {})", unsafe { GetLastError() }));
+        }
+        let device = OwnedHandle(open as usize);
+        let token =
+            TermServiceToken::open(termservice).map_err(|e| format!("cannot act as TermService (error {e})"))?;
+        // The session's id, the channel -- the provider's own, rather than
+        // one rdpdr.sys opens on Termdd -- and what may be redirected.
+        let mut connect = [0u8; 0x50];
+        connect[0x00..0x08].copy_from_slice(&(session_id as u64).to_le_bytes());
+        connect[0x18] = 1;
+        connect[0x24..0x28].copy_from_slice(&RDPDR_ENABLEMENT.to_le_bytes());
+        connect[0x28..0x30].copy_from_slice(&(server.0 as u64).to_le_bytes());
+        let connect_once = || {
+            token.run(|| ioctl(device.raw(), IOCTL_RDPDR_CONNECT, &connect)).ok_or_else(|| {
+                let error = unsafe { GetLastError() };
+                format!("rdpdr.sys refused to connect session {session_id} (error {error})")
+            })
+        };
+        // The IOCTL succeeds whenever the minirdr runs; whether the session
+        // connected shows only in the instance it hands back.
+        let mut instance_id = connect_once()?;
+        if instance_id == 0 {
+            // rdpdr.sys still has the session from an earlier connect that
+            // was never disconnected (its process killed), and connects an
+            // id once: disconnect that, and connect again. The instance is
+            // the all-ones every connect hands back.
+            tracing::info!("rdpdr.sys could not connect session {session_id}; disconnecting it there and trying again");
+            token.run(|| ioctl(device.raw(), IOCTL_RDPDR_DISCONNECT, &disconnect_input(session_id, u64::MAX)));
+            instance_id = connect_once()?;
+        }
+        if instance_id == 0 {
+            return Err(format!("rdpdr.sys could not connect session {session_id}"));
+        }
+        Ok(RdpDr { termservice, device, server, client: Arc::new(client), session_id, instance_id, logged_on: false })
+    }
+
+    /// Tells rdpdr.sys the session's user signed in, once: it then asks
+    /// the client for its drives. Err says why.
+    fn log_on(&mut self) -> Result<(), String> {
+        if self.logged_on {
+            return Ok(());
+        }
+        let mut logon = [0u8; 0x20];
+        logon[0x00..0x04].copy_from_slice(&self.session_id.to_le_bytes());
+        logon[0x10..0x18].copy_from_slice(&self.instance_id.to_le_bytes());
+        logon[0x18] = 1;
+        let token =
+            TermServiceToken::open(self.termservice).map_err(|e| format!("cannot act as TermService (error {e})"))?;
+        if token.run(|| ioctl(self.device.raw(), IOCTL_RDPDR_LOGON, &logon)).is_none() {
+            return Err(format!("its logon IOCTL failed (error {})", unsafe { GetLastError() }));
+        }
+        self.logged_on = true;
+        Ok(())
+    }
+}
+
+impl Drop for RdpDr {
+    fn drop(&mut self) {
+        // As the providers do, tell rdpdr.sys the session's channel is
+        // going. Best-effort: the session may be gone already.
+        let disconnect = disconnect_input(self.session_id, self.instance_id);
+        let done = TermServiceToken::open(self.termservice)
+            .ok()
+            .and_then(|token| token.run(|| ioctl(self.device.raw(), IOCTL_RDPDR_DISCONNECT, &disconnect)));
+        if done.is_none() {
+            tracing::debug!(
+                "rdpdr: the disconnect IOCTL for session {} failed (error {})",
+                self.session_id,
+                unsafe { GetLastError() }
+            );
+        }
+    }
+}
+
+/// The disconnect IOCTL's input for `session_id`'s connect that handed
+/// back `instance_id`.
+fn disconnect_input(session_id: u32, instance_id: u64) -> [u8; 0x20] {
+    let mut disconnect = [0u8; 0x20];
+    disconnect[0x00..0x04].copy_from_slice(&session_id.to_le_bytes());
+    disconnect[0x10..0x18].copy_from_slice(&instance_id.to_le_bytes());
+    disconnect[0x18] = 1;
+    disconnect
+}
+
+/// A connected pipe pair for a channel, (server end, client end): message
+/// mode and overlapped, as ghost-wrds' (wrds/connection.cpp), open only to
+/// SYSTEM. shade works out whether what comes is CHANNEL_PDU_HEADER-framed.
+fn channel_pipe() -> Result<(OwnedHandle, OwnedHandle), String> {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let name = wide(&format!(r"\\.\pipe\ghostd-channel-{}-{n}-{nanos:x}", std::process::id()));
+    let sddl = wide("D:P(A;;GA;;;SY)");
+    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    let built = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, ptr::null_mut())
+    };
+    if built == 0 {
+        return Err(format!("cannot build the channel pipe's security descriptor (error {})", unsafe {
+            GetLastError()
+        }));
+    }
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    let server = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            64 * 1024,
+            64 * 1024,
+            0,
+            &sa,
+        )
+    };
+    let error = unsafe { GetLastError() };
+    unsafe { LocalFree(sd) };
+    if server as isize == -1 {
+        return Err(format!("cannot make the channel pipe (error {error})"));
+    }
+    let server = OwnedHandle(server as usize);
+    let client = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            ptr::null_mut(),
+        )
+    };
+    if client as isize == -1 {
+        return Err(format!("cannot open the channel pipe (error {})", unsafe { GetLastError() }));
+    }
+    let client = OwnedHandle(client as usize);
+    let mode = PIPE_READMODE_MESSAGE;
+    unsafe { SetNamedPipeHandleState(client.raw(), &mode, ptr::null(), ptr::null()) };
+    Ok((server, client))
+}
+
+/// TermService's identity, for the rdpdr.sys IOCTLs: the driver checks its
+/// caller's token for TermService's or UmRdpService's service SID, which
+/// SYSTEM lacks. A copy of TermService's token to impersonate.
+struct TermServiceToken(OwnedHandle);
+
+impl TermServiceToken {
+    /// The token of TermService's process; Err is the Windows error.
+    fn open(termservice: u32) -> Result<Self, u32> {
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, termservice) };
+        if process.is_null() {
+            return Err(unsafe { GetLastError() });
+        }
+        let process = OwnedHandle(process as usize);
+        let mut primary: HANDLE = ptr::null_mut();
+        if unsafe { OpenProcessToken(process.raw(), TOKEN_DUPLICATE, &mut primary) } == 0 {
+            return Err(unsafe { GetLastError() });
+        }
+        let primary = OwnedHandle(primary as usize);
+        let mut token: HANDLE = ptr::null_mut();
+        let duped = unsafe {
+            DuplicateTokenEx(
+                primary.raw(),
+                TOKEN_IMPERSONATE | TOKEN_QUERY,
+                ptr::null(),
+                SecurityImpersonation,
+                TokenImpersonation,
+                &mut token,
+            )
+        };
+        if duped == 0 {
+            return Err(unsafe { GetLastError() });
+        }
+        Ok(TermServiceToken(OwnedHandle(token as usize)))
+    }
+
+    /// Runs f on this thread as TermService, then as ghostd again. f's
+    /// GetLastError survives the switch back. None if the thread can't take
+    /// the token (GetLastError says why).
+    fn run<T>(&self, f: impl FnOnce() -> Option<T>) -> Option<T> {
+        if unsafe { SetThreadToken(ptr::null(), self.0.raw()) } == 0 {
+            return None;
+        }
+        let result = f();
+        let error = unsafe { GetLastError() };
+        unsafe { RevertToSelf() };
+        unsafe { SetLastError(error) };
+        result
+    }
+}
+
+/// One synchronous IOCTL to the device, its 8 bytes of output, or None
+/// (GetLastError says why).
+fn ioctl(device: HANDLE, code: u32, input: &[u8]) -> Option<u64> {
+    let mut out = [0u8; 8];
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            device,
+            code,
+            input.as_ptr().cast::<core::ffi::c_void>(),
+            input.len() as u32,
+            out.as_mut_ptr().cast::<core::ffi::c_void>(),
+            out.len() as u32,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(u64::from_le_bytes(out))
+}
+
 /// One connection to TermService through the provider, for as long as it's
 /// open: dropping it disconnects the session (which stays signed in).
 pub struct Link {
     pipe: NamedPipeClient,
+    /// shade's end of the connection's latest RDPDR channel, as
+    /// next_event sees it, whoever is reading.
+    rdpdr: tokio::sync::watch::Sender<Option<Arc<OwnedHandle>>>,
+    /// TermService's process, as connect verified it serves the pipe:
+    /// rdpdr.sys takes its IOCTLs only from it.
+    termservice: u32,
+    /// The session TermService last named (frames 102 and 103), which the
+    /// connection's RDPDR channel is registered with rdpdr.sys for.
+    session_id: Option<u32>,
+    /// The connection's RDPDR channel, registered with rdpdr.sys.
+    rdpdr_channel: Option<RdpDr>,
+    /// The session whose user TermService last said signed in (frame 103).
+    /// That can come before the session's RDPDR channel, which is then told
+    /// once it's registered.
+    logged_on: Option<u32>,
 }
 
 fn put_str(body: &mut Vec<u8>, s: &str) {
@@ -326,7 +660,7 @@ impl Link {
                 }
                 Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
                     bail!(
-                        "ghost-wrds is not listening: `shade wrds install`, then restart TermService (see {})",
+                        "ghost-wrds is not listening: `ghostd wrds install`, then restart TermService (see {})",
                         log_dir().join("wrds.log").display()
                     )
                 }
@@ -353,7 +687,14 @@ impl Link {
         body.extend_from_slice(&request.height.to_le_bytes());
         put_str(&mut body, &request.client_name);
         put_str(&mut body, &request.client_address);
-        let mut link = Link { pipe };
+        let mut link = Link {
+            pipe,
+            rdpdr: tokio::sync::watch::channel(None).0,
+            termservice: expected,
+            session_id: None,
+            rdpdr_channel: None,
+            logged_on: None,
+        };
         link.send(&body).await?;
         Ok(link)
     }
@@ -385,14 +726,81 @@ impl Link {
         let mut f = Fields { body: &body, pos: 1 };
         Ok(Some(match body[0] {
             101 => Event::Trace(f.str()?),
-            102 => Event::SessionId(f.u32()?),
-            103 => Event::LoggedOn { session_id: f.u32()?, user: f.str()?, domain: f.str()? },
+            102 => {
+                let id = f.u32()?;
+                self.session_id = Some(id);
+                Event::SessionId(id)
+            }
+            103 => {
+                let session_id = f.u32()?;
+                self.session_id = Some(session_id);
+                self.logged_on = Some(session_id);
+                if let Some(channel) = self.rdpdr_channel.as_mut().filter(|c| c.session_id == session_id) {
+                    match channel.log_on() {
+                        Ok(()) => tracing::info!("rdpdr.sys knows session {session_id}'s user signed in"),
+                        Err(e) => tracing::warn!("the RDPDR channel of session {session_id}: {e}"),
+                    }
+                }
+                Event::LoggedOn { session_id, user: f.str()?, domain: f.str()? }
+            }
             104 => Event::Failed { hresult: f.u32()?, text: f.str()? },
             105 => Event::Disconnected,
             106 => Event::Closed,
             107 => Event::InputDevices(InputDevices { keyboard: f.u32()?, mouse: f.u32()? }),
+            108 => {
+                let (name, handle) = (f.str()?, f.u32()?);
+                if name.eq_ignore_ascii_case("RDPDR") && handle != 0 {
+                    // TermService opens the channel for each session the
+                    // connection gets, but leaves registering one with
+                    // rdpdr.sys to the provider. The handle -- the end of
+                    // ghost-wrds' pipe it passes on -- goes unused: this
+                    // registers a pipe of its own, whose server end only
+                    // rdpdr.sys and this process hold.
+                    let note = self.open_rdpdr();
+                    tracing::info!("{note}");
+                    return Ok(Some(Event::Trace(note)));
+                }
+                Event::VirtualChannel { name, handle }
+            }
             t => Event::Trace(format!("(unknown event type {t})")),
         }))
+    }
+
+    /// Registers a new RDPDR channel for the session TermService named
+    /// last, replacing (and disconnecting) the connection's previous one,
+    /// and gives shade its client end. What happened, as a line for the log.
+    fn open_rdpdr(&mut self) -> String {
+        self.rdpdr.send_replace(None);
+        self.rdpdr_channel = None;
+        let Some(session_id) = self.session_id else {
+            return "the RDPDR channel came before any session; not registering it".to_string();
+        };
+        match RdpDr::connect(self.termservice, session_id) {
+            Ok(mut channel) => {
+                let mut note = format!(
+                    "registered an RDPDR channel with rdpdr.sys for session {session_id} (instance {:#x})",
+                    channel.instance_id
+                );
+                // The user signed in before the channel came: rdpdr.sys
+                // tells shade's client so only once it's told itself.
+                if self.logged_on == Some(session_id) {
+                    match channel.log_on() {
+                        Ok(()) => note.push_str("; it knows the user signed in"),
+                        Err(e) => note.push_str(&format!("; {e}")),
+                    }
+                }
+                self.rdpdr.send_replace(Some(channel.client.clone()));
+                self.rdpdr_channel = Some(channel);
+                note
+            }
+            Err(e) => format!("the RDPDR channel of session {session_id}: {e}"),
+        }
+    }
+
+    /// shade's end of the connection's RDPDR channel (a handle in this
+    /// process, open while anyone holds it), now and as it changes.
+    pub fn rdpdr(&self) -> tokio::sync::watch::Receiver<Option<Arc<OwnedHandle>>> {
+        self.rdpdr.subscribe()
     }
 
     /// Asks TermService to disconnect the session; Closed follows.
@@ -400,13 +808,15 @@ impl Link {
         self.send(&[2u8]).await
     }
 
-    /// The size the session should be: ghost-idd takes it now, or when it
-    /// loads; another display driver ignores it.
-    pub async fn set_size(&mut self, width: u32, height: u32, refresh_hz: u32) -> Result<()> {
+    /// The size and DPI scale (percent; 0 keeps it) the session should be:
+    /// ghost-idd takes them now, or when it loads; another display driver
+    /// ignores them.
+    pub async fn set_size(&mut self, width: u32, height: u32, refresh_hz: u32, scale_percent: u32) -> Result<()> {
         let mut body = vec![3u8];
         body.extend_from_slice(&width.to_le_bytes());
         body.extend_from_slice(&height.to_le_bytes());
         body.extend_from_slice(&refresh_hz.to_le_bytes());
+        body.extend_from_slice(&scale_percent.to_le_bytes());
         self.send(&body).await
     }
 
@@ -446,7 +856,7 @@ impl Link {
                             report(Err(anyhow!("Windows closed the connection before signing the user in")));
                             break;
                         }
-                        Ok(Some(Event::SessionId(_))) | Ok(Some(Event::InputDevices(_))) => {}
+                        Ok(Some(Event::SessionId(_) | Event::InputDevices(_) | Event::VirtualChannel { .. })) => {}
                         Err(e) => {
                             tracing::info!("{label}: {e:#}");
                             report(Err(e));
@@ -454,8 +864,8 @@ impl Link {
                         }
                     },
                     command = received.recv() => match command {
-                        Some(Command::Size { width, height, refresh_hz }) => {
-                            if let Err(e) = self.set_size(width, height, refresh_hz).await {
+                        Some(Command::Size { width, height, refresh_hz, scale_percent }) => {
+                            if let Err(e) = self.set_size(width, height, refresh_hz, scale_percent).await {
                                 tracing::info!("{label}: {e:#}");
                                 break;
                             }
@@ -475,7 +885,7 @@ impl Link {
 }
 
 enum Command {
-    Size { width: u32, height: u32, refresh_hz: u32 },
+    Size { width: u32, height: u32, refresh_hz: u32, scale_percent: u32 },
 }
 
 /// A connection Link::hold follows; dropping it disconnects the session.
@@ -484,9 +894,9 @@ pub struct Held {
 }
 
 impl Held {
-    /// Asks for the session at this size (Link::set_size).
-    pub fn set_size(&self, width: u32, height: u32, refresh_hz: u32) {
-        let _ = self.commands.send(Command::Size { width, height, refresh_hz });
+    /// Asks for the session at this size and scale (Link::set_size).
+    pub fn set_size(&self, width: u32, height: u32, refresh_hz: u32, scale_percent: u32) {
+        let _ = self.commands.send(Command::Size { width, height, refresh_hz, scale_percent });
     }
 }
 
@@ -508,6 +918,7 @@ pub async fn sign_in(request: &ConnectRequest) -> Result<(Link, u32, InputDevice
                 Some(Event::Trace(text)) => tracing::debug!("signing in {}: {text}", request.user),
                 Some(Event::SessionId(id)) => tracing::info!("signing in {}: TermService created session {id}", request.user),
                 Some(Event::InputDevices(d)) => devices = d,
+                Some(Event::VirtualChannel { .. }) => {}
                 // Before sign-in, a failure is the end: Windows refused (a
                 // logon error ghost-wrds passed on, "access is denied" and
                 // the like). Dropping the link disconnects what's left.
@@ -570,6 +981,7 @@ pub async fn begin_sign_in(request: &ConnectRequest) -> Result<Begun> {
                         return Ok((id, false));
                     }
                 }
+                Some(Event::VirtualChannel { .. }) => {}
                 Some(Event::LoggedOn { session_id, .. }) => return Ok((session_id, true)),
                 Some(Event::Trace(text)) => tracing::debug!("signing in {}: {text}", request.user),
                 Some(Event::Failed { hresult, text }) => {
@@ -593,7 +1005,7 @@ pub async fn begin_sign_in(request: &ConnectRequest) -> Result<Begun> {
     Ok(Begun { link, session_id, signed_in, devices })
 }
 
-// --- shade wrds test ---
+// --- ghostd wrds test ---
 
 /// Reads a password from the console without echoing it.
 fn prompt_password(prompt: &str) -> Result<Zeroizing<String>> {
@@ -644,15 +1056,37 @@ pub async fn test(name: &str, width: u32, height: u32) -> Result<()> {
         password,
         width,
         height,
-        client_name: "shade-wrds-test".into(),
+        client_name: "ghostd-wrds-test".into(),
         client_address: "127.0.0.1".into(),
     };
     let mut link = Link::connect(&request).await?;
     drop(request);
 
     let mut disconnecting = false;
+    let mut peek = tokio::time::interval(Duration::from_secs(1));
+    let mut peeked: Option<u32> = None;
     loop {
         tokio::select! {
+            // What rdpdr.sys has written to the RDPDR channel's client end,
+            // shade's: its first message should be a Server Announce.
+            _ = peek.tick() => {
+                let rdpdr = link.rdpdr().borrow().clone();
+                if let Some(client) = rdpdr.filter(|c| peeked != Some(c.value())) {
+                    let mut buf = [0u8; 64];
+                    let (mut read, mut avail, mut left) = (0u32, 0u32, 0u32);
+                    let ok = unsafe {
+                        PeekNamedPipe(client.raw(), buf.as_mut_ptr().cast(), buf.len() as u32, &mut read, &mut avail, &mut left)
+                    };
+                    if ok == 0 {
+                        println!("  the RDPDR channel: cannot peek (error {})", unsafe { GetLastError() });
+                        peeked = Some(client.value());
+                    } else if avail > 0 {
+                        let hex: String = buf[..read as usize].iter().map(|b| format!("{b:02x}")).collect();
+                        println!("  the RDPDR channel: rdpdr.sys wrote {avail} bytes: {hex}");
+                        peeked = Some(client.value());
+                    }
+                }
+            }
             event = link.next_event() => match event? {
                 None => {
                     println!("ghost-wrds closed the pipe");
@@ -666,6 +1100,7 @@ pub async fn test(name: &str, width: u32, height: u32) -> Result<()> {
                 Some(Event::Failed { hresult, text }) => println!("failed: 0x{hresult:08x} {text}"),
                 Some(Event::Disconnected) => println!("TermService disconnected the session"),
                 Some(Event::InputDevices(d)) => println!("the session's keyboard and mouse: {d:?}"),
+                Some(Event::VirtualChannel { name, handle }) => println!("TermService opened channel {name} (handle {handle:#x})"),
                 Some(Event::Closed) => {
                     println!("TermService closed the connection");
                     break;

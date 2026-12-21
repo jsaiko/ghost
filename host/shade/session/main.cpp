@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
-// shade-session: the session agent of shade, the Windows host. Streams the
-// desktop of the session it runs in to one spectre viewer and injects that
-// viewer's input.
+// shade: the session agent of ghost's Windows host, as wraith is of the
+// Linux one. Streams the desktop of the session it runs in to one spectre
+// viewer and injects that viewer's input.
 //
 // Two ways to run:
 //  - by hand, with a fixed port and a static token (gdp-spec.md §6.11);
-//  - under shade.exe (-S), which sends the session secret and a port range
+//  - under ghostd.exe (-S), which sends the session secret and a port range
 //    over stdin, takes the port and certificate fingerprint back on
 //    stdout, and mints the single-use tokens (§4.8) its lobby hands out.
 
@@ -15,12 +15,20 @@
 #include "common/win_util.hpp"
 #include "gdp/clock.hpp"
 #include "gdp/error_codes.hpp"
+#include "gdp/fec.hpp"
+#include "gdp/refine.hpp"
 #include "gdp/version.hpp"
 #include "session.pb.h"
 #include "session/audio/audio_pipeline.hpp"
 #include "session/audio/microphone.hpp"
-#include "session/clipboard/win_clipboard.hpp"
+#include "session/clipboard/user_clipboard.hpp"
+#include "session/files/clipboard_helper.hpp"
+#include "session/files/files_helper.hpp"
+#include "session/files/session_files.hpp"
+#include "session/files/user_token.hpp"
 #include "session/input/input_injector.hpp"
+#include "session/report/report_cli.hpp"
+#include "session/report/report_server.hpp"
 #include "session/service_channel.hpp"
 #include "session/session_cert.hpp"
 #include "session/session_server.hpp"
@@ -29,11 +37,14 @@
 
 #include <windows.h>
 
+#include <powerbase.h>
+#include <shellscalingapi.h>
 #include <timeapi.h>
 #include <wtsapi32.h>
 
 #include <openssl/crypto.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -55,6 +66,8 @@ std::atomic<uint64_t> g_end_code{(uint64_t)gdp::ErrorCode::kSessionEnded};
 HANDLE g_viewer_closed = nullptr;
 // How long Windows may be kept waiting for that while it ends the session.
 constexpr DWORD kViewerCloseMs = 5000;
+// How often whether the desktop holds the display awake is checked.
+constexpr uint64_t kIdleCheckUs = 1'000'000;
 
 // AudioCapture DWORD under ghost-wrds's key: whether sessions get a
 // microphone, as ghost-audio.dll reads it (audio/devices.cpp). 1, the
@@ -67,6 +80,76 @@ bool audio_capture_enabled() {
 		return true;
 	}
 	return v != 0;
+}
+
+// ClientScale DWORD under ghost-wrds's key: whether the session takes the
+// viewer's scale with its size (gdp-spec.md §6.2), as wraith's
+// display.client_scale. 1, the default, or 0 to leave the session's own.
+bool client_scale_enabled() {
+	DWORD v = 1;
+	DWORD size = sizeof v;
+	if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ghost\\wrds", L"ClientScale", RRF_RT_REG_DWORD, nullptr, &v,
+			&size) != ERROR_SUCCESS) {
+		return true;
+	}
+	return v != 0;
+}
+
+// FileTransfer DWORD under ghost-wrds's key: whether viewers may send files
+// to the session and take the files copied in it (gdp-spec.md §7.12). 1,
+// the default, or 0.
+bool file_transfer_enabled() {
+	DWORD v = 1;
+	DWORD size = sizeof v;
+	if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ghost\\wrds", L"FileTransfer", RRF_RT_REG_DWORD, nullptr, &v,
+			&size) != ERROR_SUCCESS) {
+		return true;
+	}
+	return v != 0;
+}
+
+// Fec DWORD under ghost-wrds's key: forward error correction for the video
+// (gdp-spec.md §9.7), as wraith's network.fec. Absent, parity follows the
+// viewer's loss; 0 sends none (and "fec" isn't offered); 1-100 always sends
+// that many percent.
+void fec_setting(shade::FecController::Mode *mode, double *fixed_ratio) {
+	DWORD v = 0;
+	DWORD size = sizeof v;
+	if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ghost\\wrds", L"Fec", RRF_RT_REG_DWORD, nullptr, &v, &size) !=
+		ERROR_SUCCESS) {
+		*mode = shade::FecController::Mode::kAuto;
+	} else if (v == 0) {
+		*mode = shade::FecController::Mode::kOff;
+	} else {
+		*mode = shade::FecController::Mode::kFixed;
+		*fixed_ratio = std::min<DWORD>(v, 100) / 100.0;
+	}
+}
+
+// Whether a program holds the display awake (SetThreadExecutionState's or a
+// power request's ES_DISPLAY_REQUIRED: a video playing, a presentation), for
+// DesktopState (gdp-spec.md §7.13). Windows keeps one execution state for
+// the whole machine, so on a host with several users this is true while any
+// of their sessions holds it: a hint that may keep a viewer's display awake
+// for someone else's video.
+bool display_required() {
+	EXECUTION_STATE state = 0;
+	if (CallNtPowerInformation(SystemExecutionState, nullptr, 0, &state, sizeof state) != 0) {
+		return false;
+	}
+	return (state & ES_DISPLAY_REQUIRED) != 0;
+}
+
+// The scale Windows draws the monitor showing `output` at: its effective
+// DPI over 96. This process is per-monitor DPI aware, so it's the real one.
+double monitor_scale(const RECT &output) {
+	HMONITOR monitor = MonitorFromRect(&output, MONITOR_DEFAULTTOPRIMARY);
+	UINT dpi_x = 0;
+	UINT dpi_y = 0;
+	if (FAILED(GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpi_x, &dpi_y)) || dpi_x == 0) {
+		return 1.0;
+	}
+	return dpi_x / 96.0;
 }
 
 BOOL WINAPI on_console_ctrl(DWORD) {
@@ -95,6 +178,16 @@ bool is_gdp_winstation(const std::wstring &winstation) {
 	const size_t n = wcslen(kGdp);
 	return winstation.size() >= n && _wcsnicmp(winstation.c_str(), kGdp, n) == 0 &&
 		(winstation.size() == n || winstation[n] == L'#');
+}
+
+// Whether ghost-wrds gives a GDP session's RDPDR a channel: its
+// DriveRedirection switch (wrds/config.hpp), on unless set to 0.
+bool wrds_drive_redirection() {
+	DWORD value = 1;
+	DWORD size = sizeof value;
+	RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\ghost\\wrds", L"DriveRedirection", RRF_RT_REG_DWORD, nullptr, &value,
+		&size);
+	return value != 0;
 }
 
 // Set when this session is GDP's (ghost-wrds connected it): it ends if the
@@ -144,9 +237,9 @@ void end_on_sign_out() {
 		WNDCLASSW wc{};
 		wc.lpfnWndProc = on_end_session;
 		wc.hInstance = GetModuleHandleW(nullptr);
-		wc.lpszClassName = L"shade-session";
+		wc.lpszClassName = L"shade";
 		RegisterClassW(&wc);
-		HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"shade-session", WS_POPUP, 0, 0, 0, 0,
+		HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"shade", WS_POPUP, 0, 0, 0, 0,
 			nullptr, nullptr, wc.hInstance, nullptr);
 		if (!hwnd) {
 			SHADE_LOG_ERROR("cannot watch for signing out: %lu", GetLastError());
@@ -164,20 +257,22 @@ void end_on_sign_out() {
 
 void usage() {
 	fprintf(stderr,
-		"usage: shade-session -l PORT [-t TOKEN] [options]\n"
-		"       shade-session -S [options]\n"
+		"usage: shade -l PORT [-t TOKEN] [options]\n"
+		"       shade -S [options]\n"
+		"       shade --report [DIRECTORY]\n"
 		"\n"
 		"Streams this Windows session to one spectre client. With -l, without a\n"
 		"lobby (gdp-spec.md 6.11), the token from -t or SHADE_TOKEN; with -S, as\n"
-		"started by shade.exe, which sends its settings on stdin.\n"
+		"started by ghostd.exe, which sends its settings on stdin. --report, run in\n"
+		"the session, writes a support report (default: to the desktop).\n"
 		"\n"
 		"  -l PORT     UDP port to listen on\n"
 		"  -t TOKEN    static token the client must present\n"
-		"  -S          run under shade.exe\n"
+		"  -S          run under ghostd.exe\n"
 		"  -c CERT     PEM certificate (default: a throwaway one, generated)\n"
 		"  -k KEY      PEM private key for -c\n"
-		"  -b MBPS     video bitrate, Mbit/s (default 20)\n"
-		"  -r FPS      frame rate (default 60)\n"
+		"  -b MBPS     video bitrate ceiling, Mbit/s (default 80)\n"
+		"  -r FPS      highest frame rate a viewer may ask for (default 60)\n"
 		"  -g          capture with GDI, never Desktop Duplication\n"
 		"  -v          verbose logging\n");
 }
@@ -195,8 +290,23 @@ bool parse_int(const char *s, int lo, int hi, int *out) {
 } // namespace
 
 int main(int argc, char **argv) {
+	// A support report (session/report/report_cli.hpp), run by the user in
+	// the session: `--report [directory]`.
+	if (argc >= 2 && strcmp(argv[1], "--report") == 0) {
+		return shade::run_report_mode(argc >= 3 ? argv[2] : nullptr);
+	}
+	// The clipboard helper (session/files/files_helper.hpp), which
+	// shade starts as the session's user: `-F IN OUT [-v]`, the
+	// pipe handles it inherited.
+	if (argc >= 4 && strcmp(argv[1], "-F") == 0) {
+		shade::log_init(argc >= 5 && strcmp(argv[4], "-v") == 0 ? shade::LogLevel::Debug : shade::LogLevel::Info);
+		HANDLE in = (HANDLE)(uintptr_t)_strtoui64(argv[2], nullptr, 10);
+		HANDLE out = (HANDLE)(uintptr_t)_strtoui64(argv[3], nullptr, 10);
+		return shade::run_files_helper(in, out);
+	}
+
 	int port = 0;
-	int mbps = 20;
+	int mbps = 80; // wraith's encode.max_bitrate_mbps
 	int fps = 60;
 	bool force_gdi = false;
 	bool verbose = false;
@@ -276,7 +386,7 @@ int main(int argc, char **argv) {
 		}
 		std::vector<uint8_t> secret(init.session_secret().begin(), init.session_secret().end());
 		verifier = std::make_unique<shade::TokenVerifier>(secret, *rid);
-		SHADE_LOG_INFO("started by shade.exe for session type \"%s\"", init.session_type().c_str());
+		SHADE_LOG_INFO("started by ghostd.exe for session type \"%s\"", init.session_type().c_str());
 	}
 
 	// Per-monitor DPI awareness: capture and input work in physical pixels.
@@ -284,7 +394,7 @@ int main(int argc, char **argv) {
 	timeBeginPeriod(1);
 	SetConsoleCtrlHandler(on_console_ctrl, TRUE);
 	g_viewer_closed = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-	// Under the service, in a session ghost-wrds connected; not under `shade
+	// Under the service, in a session ghost-wrds connected; not under `ghostd
 	// serve`, which streams its own session wherever it's connected.
 	if (managed) {
 		std::wstring winstation = winstation_name();
@@ -298,7 +408,7 @@ int main(int argc, char **argv) {
 	if (cert_file.empty()) {
 		wchar_t temp[MAX_PATH];
 		GetTempPathW(MAX_PATH, temp);
-		std::wstring dir = std::wstring(temp) + L"shade-session-" + std::to_wstring(GetCurrentProcessId());
+		std::wstring dir = std::wstring(temp) + L"shade-" + std::to_wstring(GetCurrentProcessId());
 		if (!shade::generate_session_cert(dir, &cert, &error)) {
 			return fail(gdp::ErrorCode::kSessionStartFailed, error);
 		}
@@ -333,6 +443,8 @@ int main(int argc, char **argv) {
 	sc.host_user = !init.user_name().empty() ? init.user_name() : shade::current_user_name();
 	sc.host_name = shade::computer_name();
 	sc.bitrate_ceiling_bps = pc.bitrate_bps;
+	sc.client_scale = client_scale_enabled();
+	sc.max_refresh_hz = (uint32_t)fps;
 
 	// The session's audio (gdp-spec.md §10): its output device, "Remote
 	// Audio (Ghost)", which ghost-audio.dll gives only the sessions
@@ -358,14 +470,53 @@ int main(int argc, char **argv) {
 		}
 	}
 
-	// Text copied either side (gdp-spec.md §7.9), offered only if this can
-	// watch the session's clipboard.
-	shade::WinClipboard clipboard;
-	bool have_clipboard = clipboard.start(&error);
-	if (have_clipboard) {
-		sc.capabilities.push_back(gdp::kCapabilityClipboard);
+	// Lossless refinement (gdp-spec.md §7.8): every frame is read back for
+	// x264 anyway, so the layer costs a hash per tile and the tiles it sends.
+	sc.capabilities.push_back(gdp::kCapabilityRefine);
+
+	// Forward error correction (gdp-spec.md §9.7), unless Fec is 0.
+	fec_setting(&sc.fec_mode, &sc.fec_fixed_ratio);
+	if (sc.fec_mode != shade::FecController::Mode::kOff) {
+		sc.capabilities.push_back(gdp::kCapabilityFec);
 	} else {
-		SHADE_LOG_INFO("no clipboard sync: %s", error.c_str());
+		SHADE_LOG_INFO("no fec: Fec is 0");
+	}
+
+	// Text copied either side (gdp-spec.md §7.9), read and written by the
+	// clipboard helper as the session's user (files/clipboard_helper.hpp),
+	// from the first viewer with "clipboard" on, once someone is signed in.
+	// Until then there is nothing that is the user's to copy.
+	shade::SessionUser session_user;
+	shade::UserClipboard clipboard;
+	shade::ClipboardHelper clipboard_helper([&session_user] { return session_user.token(); },
+		[&clipboard](const shade::files::ClipboardChanged &now) { clipboard.changed(now); });
+	sc.capabilities.push_back(gdp::kCapabilityClipboard);
+
+	// Files both ways (gdp-spec.md §7.12), done as the session's user
+	// (files/user_token.hpp): what the viewer sends goes to their Downloads,
+	// what they copy in Explorer goes to the viewer, and with the clipboard,
+	// the viewer's own copies can be pasted here.
+	// The viewer's shared folders are drives, \\tsclient\<name>, through
+	// Windows' drive redirection (drives/drives.hpp), once ghostd.exe passes
+	// the channel ghost-wrds opened for it: "file-share" is offered to the
+	// viewers that come while it is open, or coming. Declared before `files`, which
+	// reads for it, to outlive it.
+	shade::Drives drives;
+	// In a session ghost-wrds connected, the channel comes just after a
+	// viewer may attach: "file-share" is offered from the start.
+	if (g_end_on_take_over && wrds_drive_redirection()) {
+		drives.expect_channel();
+	}
+	std::mutex channel_mutex;
+	HANDLE pending_channel = nullptr; // from the service's thread, under channel_mutex
+	std::unique_ptr<shade::SessionFiles> files;
+	shade::SessionServer *server_ptr = nullptr;
+	if (file_transfer_enabled()) {
+		sc.capabilities.push_back(gdp::kCapabilityFile);
+		sc.capabilities.push_back(gdp::kCapabilityFileClipboard);
+		sc.capabilities.push_back(gdp::kCapabilityFileShare);
+	} else {
+		SHADE_LOG_INFO("no file transfer: FileTransfer is 0");
 	}
 
 	auto report_viewer = [&](bool attached) {
@@ -376,20 +527,40 @@ int main(int argc, char **argv) {
 		}
 	};
 	shade::SessionServer::Hooks hooks;
-	hooks.viewer_attached = [&](bool bt709) {
+	hooks.viewer_attached = [&](const shade::SessionServer::ViewerTerms &terms) {
 		injector.set_output_rect(pipeline.output_rect());
-		pipeline.set_active(true, bt709 ? shade::YuvMatrix::Bt709 : shade::YuvMatrix::Bt601);
+		shade::VideoPipeline::ViewerTerms video;
+		video.matrix = terms.bt709 ? shade::YuvMatrix::Bt709 : shade::YuvMatrix::Bt601;
+		video.refine = terms.refine;
+		video.network_profile = terms.network_profile;
+		pipeline.set_active(true, video);
 		audio.set_encoding(true);
+		if (terms.clipboard) {
+			clipboard_helper.want();
+		}
+		if (terms.file) {
+			files = std::make_unique<shade::SessionFiles>(server_ptr, &session_user, &clipboard_helper, &drives,
+				terms, clipboard.current_files());
+		}
+		if (terms.file_share) {
+			drives.viewer_attached(terms.client_name);
+		}
 		report_viewer(true);
 	};
 	hooks.viewer_detached = [&] {
-		pipeline.set_active(false, shade::YuvMatrix::Bt601);
+		files.reset();
+		drives.viewer_left();
+		pipeline.set_active(false);
 		audio.set_encoding(false);
 		injector.release_all();
 		report_viewer(false);
 	};
 	hooks.keyframe_requested = [&] { pipeline.request_keyframe(); };
-	hooks.resize_requested = [&](uint32_t w, uint32_t h, uint32_t refresh_mhz) {
+	hooks.bitrate_changed = [&](uint32_t bitrate_bps) { pipeline.set_bitrate(bitrate_bps); };
+	hooks.network_profile_changed = [&](int profile) { pipeline.set_network_profile(profile); };
+	hooks.refine_paused = [&](bool paused) { pipeline.set_refine_paused(paused); };
+	hooks.frames_lost = [&](const std::vector<uint64_t> &seqs, bool unknown) { pipeline.frames_lost(seqs, unknown); };
+	hooks.resize_requested = [&](uint32_t w, uint32_t h, uint32_t refresh_mhz, uint32_t scale_percent) {
 		// Only the service can resize the Windows session, and only one it
 		// had TermService create; started by hand, the output stays as is.
 		if (!service) {
@@ -399,6 +570,7 @@ int main(int argc, char **argv) {
 		msg.mutable_resize()->set_width(w);
 		msg.mutable_resize()->set_height(h);
 		msg.mutable_resize()->set_refresh_mhz(refresh_mhz);
+		msg.mutable_resize()->set_scale_percent(scale_percent);
 		service->send(msg);
 		return true;
 	};
@@ -417,12 +589,23 @@ int main(int argc, char **argv) {
 		service->send(msg);
 		g_stop = true;
 	};
-	hooks.output_size = [&](int *w, int *h, uint32_t *refresh_mhz) {
-		pipeline.output_size(w, h);
-		*refresh_mhz = (uint32_t)fps * 1000;
-	};
-	hooks.clipboard_received = [&](const std::string &text) { clipboard.set_text(text); };
+	hooks.output_size = [&](int *w, int *h) { pipeline.output_size(w, h); };
+	hooks.frame_rate_changed = [&](uint32_t hz) { pipeline.set_fps((int)hz); };
+	hooks.output_scale = [&] { return monitor_scale(pipeline.output_rect()); };
+	hooks.clipboard_received = [&](const std::string &text) { clipboard_helper.set_text(text); };
 	hooks.clipboard_text = [&] { return clipboard.current(); };
+	hooks.stream_opened = [&](std::unique_ptr<gdp::Stream> stream) {
+		if (files) {
+			files->add_stream(std::move(stream));
+		}
+	};
+	hooks.file_list_received = [&](const gdp::session::FileList &list) {
+		if (files) {
+			files->client_list(list);
+		}
+	};
+	hooks.file_share_available = [&] { return drives.available(); };
+	hooks.file_share_received = [&](const gdp::session::FileShare &share) { drives.share(share); };
 	hooks.microphone_reset = [&] { microphone.reset(); };
 	hooks.microphone_packet = [&](uint16_t seq, const uint8_t *data, size_t len) {
 		microphone.on_packet(seq, data, len);
@@ -441,7 +624,11 @@ int main(int argc, char **argv) {
 		}
 	};
 
+	// Declared first, so it outlives the server: a DiagnosticsRequest it
+	// asked for answers into it.
+	shade::ReportServer reports;
 	shade::SessionServer server(sc, hooks);
+	server_ptr = &server;
 	if (managed) {
 		// The first free port of the range: another session may hold the rest.
 		port = 0;
@@ -475,8 +662,10 @@ int main(int argc, char **argv) {
 	int w = 0;
 	int h = 0;
 	pipeline.output_size(&w, &h);
-	SHADE_LOG_INFO("listening on UDP port %d, streaming %dx%d at up to %d fps, %d Mbit/s", port, w, h, fps, mbps);
+	SHADE_LOG_INFO("listening on UDP port %d, streaming %dx%d at up to %d fps and %d Mbit/s", port, w, h, fps, mbps);
 	SHADE_LOG_INFO("certificate fingerprint %s", cert.sha256.c_str());
+	// `shade --report`, run in this session, asks through it.
+	reports.start();
 	if (service) {
 		shade::control::SessionToService msg;
 		msg.mutable_ready()->set_port((uint32_t)port);
@@ -484,15 +673,28 @@ int main(int argc, char **argv) {
 		service->send(msg);
 		service->watch([](const shade::control::SessionEnd *end) {
 			if (end) {
-				SHADE_LOG_INFO("shade.exe ended the session: %s", end->message().c_str());
+				SHADE_LOG_INFO("ghostd.exe ended the session: %s", end->message().c_str());
 				g_end_code = end->code();
 			} else {
-				SHADE_LOG_INFO("shade.exe closed the channel; ending");
+				SHADE_LOG_INFO("ghostd.exe closed the channel; ending");
 			}
 			g_stop = true;
 		},
 		[&injector](const shade::control::SessionInput &input) {
 			injector.set_devices((HANDLE)(uintptr_t)input.keyboard(), (HANDLE)(uintptr_t)input.mouse());
+		},
+		[&](const shade::control::SessionChannel &channel) {
+			HANDLE h = (HANDLE)(uintptr_t)channel.handle();
+			if (channel.name() != "RDPDR" || !h) {
+				CloseHandle(h);
+				return;
+			}
+			// For the session's thread, which owns the drives.
+			std::lock_guard<std::mutex> lock(channel_mutex);
+			if (pending_channel) {
+				CloseHandle(pending_channel);
+			}
+			pending_channel = h;
 		});
 	} else {
 		fprintf(stderr, "\nconnect with:\n  spectre -h %s -p %d -P %s -t <token>\n\n", sc.host_name.c_str(), port,
@@ -501,12 +703,39 @@ int main(int argc, char **argv) {
 
 	shade::CursorImage last_shape;
 	bool cursor_hidden = false;
+	uint64_t next_idle_check_us = 0;
 	while (!g_stop) {
 		WaitForSingleObject(pipeline.event_handle(), 2);
 		server.poll();
+		// Rate control's frame gate, for the frames the pipeline encodes next.
+		server.frames_skipped(pipeline.take_frames_skipped());
+		pipeline.set_send_allowed(server.video_gate_open());
+		reports.poll(server);
+		// DesktopState (gdp-spec.md §7.13): a change may be reported a little late.
+		if (uint64_t now = gdp::monotonic_us(); now >= next_idle_check_us) {
+			next_idle_check_us = now + kIdleCheckUs;
+			server.set_idle_inhibited(display_required());
+		}
+		// The clipboard helper started, or started again if it died: it
+		// tells what the clipboard holds as it starts.
+		clipboard_helper.poll();
 		std::string copied;
-		if (have_clipboard && clipboard.take_change(&copied)) {
+		if (clipboard.take_change(&copied)) {
 			server.send_clipboard(copied);
+		}
+		std::vector<std::string> copied_files;
+		if (clipboard.take_files_change(&copied_files) && files) {
+			files->copied_files_changed(copied_files);
+		}
+		if (files) {
+			files->poll();
+		}
+		{
+			std::lock_guard<std::mutex> lock(channel_mutex);
+			if (pending_channel) {
+				drives.set_channel(pending_channel);
+				pending_channel = nullptr;
+			}
 		}
 		shade::AudioPipeline::Packet packet;
 		while (audio.pop(&packet)) {
@@ -516,7 +745,8 @@ int main(int argc, char **argv) {
 		while (pipeline.pop(&ev)) {
 			switch (ev.kind) {
 			case shade::PipelineEvent::Kind::kVideo:
-				server.send_video_frame(ev.data, ev.keyframe, ev.capture_us, ev.width, ev.height);
+				server.send_video_frame(ev.data, ev.keyframe, ev.capture_us, ev.width, ev.height, ev.seq,
+					ev.layer_only);
 				injector.set_output_rect(pipeline.output_rect());
 				break;
 			case shade::PipelineEvent::Kind::kCursorShape:
@@ -543,6 +773,13 @@ int main(int argc, char **argv) {
 	server.close_viewer(g_end_code);
 	server.poll();
 	SetEvent(g_viewer_closed);
+	if (service) {
+		shade::control::SessionToService msg;
+		msg.mutable_ending()->set_code((uint32_t)g_end_code);
+		service->send(msg);
+	}
+	// Partial files deleted, the viewer's copy off the clipboard.
+	files.reset();
 	pipeline.stop();
 	injector.release_all();
 	cert.remove_files();

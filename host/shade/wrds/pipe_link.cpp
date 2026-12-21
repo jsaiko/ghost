@@ -129,7 +129,7 @@ bool PipeLink::send(FrameWriter& frame)
     DWORD n = 0;
     bool ok = WriteFile(pipe_, b.data(), static_cast<DWORD>(b.size()), nullptr, &ov) != 0;
     if (!ok && GetLastError() == ERROR_IO_PENDING) {
-        // A shade.exe that stops reading must not stall TermService's
+        // A ghostd.exe that stops reading must not stall TermService's
         // threads, which send most events.
         if (WaitForSingleObject(ov.hEvent, 5000) != WAIT_OBJECT_0) {
             CancelIoEx(pipe_, &ov);
@@ -211,7 +211,7 @@ void PipeLink::close()
         read_pending_ = false;
     }
     // Only closed, not DisconnectNamedPipe'd: that would discard what
-    // shade.exe hasn't read yet, often the last word (FAILED, CLOSED). It
+    // ghostd.exe hasn't read yet, often the last word (FAILED, CLOSED). It
     // reads that, then the end of the pipe.
     CloseHandle(pipe_);
     pipe_ = INVALID_HANDLE_VALUE;

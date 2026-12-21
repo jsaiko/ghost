@@ -4,10 +4,10 @@
 // One GDP connection as TermService sees it: an IWRdsProtocolConnection
 // that hands over the user's credentials, so TermService signs them in to a
 // new session (or reconnects their disconnected one), and reports what
-// happens to shade.exe over the control pipe.
+// happens to ghostd.exe over the control pipe.
 //
-// There is no wire protocol here: the GDP session itself is shade-session's
-// business, started by shade.exe in the session this connection lands in.
+// There is no wire protocol here: the GDP session itself is shade's
+// business, started by ghostd.exe in the session this connection lands in.
 // Display comes from a remote-session IDD (IWRdsWddmIddProps, ghost-idd)
 // once it exists.
 
@@ -30,7 +30,7 @@ namespace wrds {
 
 class InputDevices;
 
-// What shade.exe asks for: whose session, at what size, from where.
+// What ghostd.exe asks for: whose session, at what size, from where.
 struct ClientRequest {
     std::wstring user;
     std::wstring domain;
@@ -82,9 +82,9 @@ public:
     // Signalled when TermService closes the connection.
     HANDLE closed_event() const { return closed_; }
 
-    // SIZE: the size the session should be, for ghost-idd -- now, or when
-    // its device loads.
-    void set_size(uint32_t width, uint32_t height, uint32_t refresh_hz);
+    // SIZE: the size and DPI scale (percent; 0 keeps it) the session should
+    // be, for ghost-idd -- now, or when its device loads.
+    void set_size(uint32_t width, uint32_t height, uint32_t refresh_hz, uint32_t scale_percent);
 
     // IUnknown
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override;
@@ -138,7 +138,7 @@ public:
 private:
     ~Connection() override;
 
-    // Logs a line and sends it to shade.exe as a TRACE.
+    // Logs a line and sends it to ghostd.exe as a TRACE.
     void trace(_Printf_format_string_ const wchar_t* fmt, ...);
     // Passes the wanted size to ghost-idd, if its device is loaded.
     void send_size_locked();
@@ -159,13 +159,19 @@ private:
     // to their old session and asks again, for that session's.
     std::unique_ptr<InputDevices> input_;
     unsigned long input_session_ = kNoSession;
-    // The session's ghost-idd device (OnDriverLoad), and the size it should
-    // be: CONNECT's, then each SIZE's. Both under idd_mutex_.
+    // The session's ghost-idd device (OnDriverLoad), and the size and scale it
+    // should be: CONNECT's size, then each SIZE's. All under idd_mutex_.
     std::mutex idd_mutex_;
     HANDLE idd_driver_ = nullptr;
     uint32_t want_width_ = 0;
     uint32_t want_height_ = 0;
     uint32_t want_refresh_ = 0;
+    uint32_t want_scale_ = 0;
+    // shade's ends of the virtual channels TermService opened
+    // (CreateVirtualChannel), kept until the connection goes: ghostd.exe
+    // duplicates them by value, which must not name something else by then.
+    std::mutex channel_mutex_;
+    std::vector<HANDLE> channel_ends_;
     // Whether WTS_QUERY_AUDIOENUM_DLL's answer has been logged.
     std::atomic<bool> audio_enum_told_{false};
 };

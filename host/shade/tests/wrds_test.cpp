@@ -3,7 +3,7 @@
 
 // ghost-wrds against a stand-in for TermService: a listener callback that
 // makes the calls TermService makes on a connection, in its order, while
-// this test plays shade.exe on the control pipe. Built with a pipe name and
+// this test plays ghostd.exe on the control pipe. Built with a pipe name and
 // ACL of its own (CMakeLists.txt), so it runs unelevated beside a real one.
 
 #include <windows.h>
@@ -93,6 +93,23 @@ Bytes client_answer(IWRdsProtocolLicenseConnection* lic, Bytes server_msg, uint8
 
 // RDS licensing's server side, as TermService runs it: a proprietary
 // certificate, a platform challenge, then STATUS_VALID_CLIENT.
+// One read or write on an overlapped handle, waited for: the bytes moved,
+// or -1.
+long overlapped_io(HANDLE h, bool write, char* buf, DWORD len)
+{
+    OVERLAPPED ov{};
+    ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    BOOL ok = write ? WriteFile(h, buf, len, nullptr, &ov) : ReadFile(h, buf, len, nullptr, &ov);
+    DWORD n = 0;
+    if (!ok && GetLastError() != ERROR_IO_PENDING) {
+        CloseHandle(ov.hEvent);
+        return -1;
+    }
+    ok = GetOverlappedResult(h, &ov, &n, TRUE);
+    CloseHandle(ov.hEvent);
+    return ok ? static_cast<long>(n) : -1;
+}
+
 void license_exchange(IWRdsProtocolLicenseConnection* lic)
 {
     WRDS_LICENSE_CAPABILITIES caps{};
@@ -468,17 +485,33 @@ public:
         if (idd) {
             idd->Release();
         }
+        // UmRdpService opens drive redirection's channel while Windows
+        // signs the user in; other channels the provider doesn't carry.
+        ULONG_PTR channel = 0;
+        CHECK(conn->CreateVirtualChannel(const_cast<CHAR*>("RDCamera_Device_Enumerator"), FALSE, 0, &channel) ==
+              E_NOTIMPL);
+        if (wrds::config::drive_redirection()) {
+            CHECK(conn->CreateVirtualChannel(const_cast<CHAR*>("RDPDR"), TRUE, 0, &channel) == S_OK && channel);
+            // The RDPDR server's first PDUs, which shade reads one at a time.
+            HANDLE server = reinterpret_cast<HANDLE>(channel);
+            CHECK(overlapped_io(server, true, const_cast<char*>("rDnI announce"), 13) == 13);
+            CHECK(overlapped_io(server, true, const_cast<char*>("rDPS caps"), 9) == 9);
+            channel_server = server;
+        }
         CHECK(conn->IsUserAllowedToLogon(7, 0, const_cast<WCHAR*>(L"DOM"), const_cast<WCHAR*>(L"alice")) == S_OK);
         WCHAR user[] = L"alice";
         WCHAR domain[] = L"DOM";
         CHECK(conn->LogonNotify(0, user, domain, &session, nullptr) == S_OK);
 
-        // shade.exe disconnects; TermService finishes the connection.
+        // ghostd.exe disconnects; TermService finishes the connection.
         CHECK(WaitForSingleObject(cb->broken, 10000) == WAIT_OBJECT_0);
         CHECK(conn->PreDisconnect(0) == S_OK);
         CHECK(conn->DisconnectNotify() == S_OK);
         CHECK(conn->Close() == S_OK);
     }
+
+    // TermService's end of the last RDPDR channel, which it closes itself.
+    HANDLE channel_server = nullptr;
 
 private:
     ~FakeListenerCallback() override
@@ -600,6 +633,19 @@ int main()
     // No input devices in the test (wrds_test_config.h).
     CHECK(next_event(pipe, body) == wrds::kInputDevices);
     CHECK(body.size() == 9 && u32_at(body, 1) == 0 && u32_at(body, 5) == 0);
+    if (wrds::config::drive_redirection()) {
+        // shade's end of RDPDR, for ghostd.exe to duplicate (here, in this
+        // process already): each PDU one message.
+        CHECK(next_event(pipe, body) == wrds::kVirtualChannel);
+        CHECK(body.size() == 1 + 4 + 5 + 4 && u32_at(body, 1) == 5 && std::memcmp(&body[5], "RDPDR", 5) == 0);
+        HANDLE shade_end = ULongToHandle(u32_at(body, 10));
+        char pdu[64];
+        CHECK(overlapped_io(shade_end, false, pdu, sizeof pdu) == 13 && std::memcmp(pdu, "rDnI", 4) == 0);
+        CHECK(overlapped_io(shade_end, false, pdu, sizeof pdu) == 9 && std::memcmp(pdu, "rDPS", 4) == 0);
+        CHECK(overlapped_io(shade_end, true, const_cast<char*>("rDCC reply"), 10) == 10);
+        CHECK(overlapped_io(callback->channel_server, false, pdu, sizeof pdu) == 10);
+        CloseHandle(callback->channel_server);
+    }
     CHECK(next_event(pipe, body) == wrds::kLoggedOn);
     CHECK(body.size() >= 5 && u32_at(body, 1) == 7);
 
@@ -627,13 +673,16 @@ int main()
     CHECK(write_frame(pipe, req));
     CHECK(next_event(pipe, body) == wrds::kSessionId);
     CHECK(next_event(pipe, body) == wrds::kInputDevices);
+    if (wrds::config::drive_redirection()) {
+        CHECK(next_event(pipe, body) == wrds::kVirtualChannel);
+    }
     CHECK(next_event(pipe, body) == wrds::kLoggedOn);
     CloseHandle(pipe);
     CHECK(WaitForSingleObject(callback->done, 10000) == WAIT_OBJECT_0);
     CHECK(callback->accepted_hres == 0);
     callback->reject_display = false;
 
-    // A refused connection: shade.exe hears why before the pipe closes,
+    // A refused connection: ghostd.exe hears why before the pipe closes,
     // however late it reads.
     callback->refuse = true;
     pipe = open_pipe();

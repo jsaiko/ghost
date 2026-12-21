@@ -14,17 +14,26 @@
 // Otherwise (a console or RDP session, which has devices of its own) with
 // SendInput, which reaches only the desktop its thread is attached to and,
 // under UIPI, only windows at or below its integrity level. As the service
-// starts it -- as SYSTEM, in the user's Windows session -- shade-session
+// starts it -- as SYSTEM, in the user's Windows session -- shade
 // follows the input desktop and reaches everything: sign-in, the lock
 // screen, UAC, elevated windows. Started as a user, it reaches none of
 // those.
+//
+// Neither path repeats a held key: a keyboard's typematic repeat comes
+// from the keyboard itself, and spectre sends one press per key (on a
+// Linux host, the Wayland clients repeat it). So this repeats the key
+// pressed last, as a keyboard would, at the session's keyboard delay and
+// rate.
 #pragma once
 
 #include <windows.h>
 
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <set>
+#include <thread>
 
 namespace shade {
 
@@ -59,8 +68,19 @@ private:
 	void send(INPUT *inputs, UINT count);
 	// False, sending nothing, unless the devices can take all of it.
 	bool send_to_devices(INPUT *inputs, UINT count);
+	// Sends the repeats of repeat_usage_ while it is held.
+	void repeat_loop();
 
 	std::mutex devices_mutex_;
+	// Held across a key's state change and its sending, so a repeat never
+	// goes out after its key's release.
+	std::mutex keys_mutex_;
+	std::condition_variable repeat_cv_;
+	std::thread repeat_thread_;
+	bool stopping_ = false;
+	uint32_t repeat_usage_ = 0; // 0: none
+	std::chrono::steady_clock::time_point next_repeat_;
+	std::chrono::steady_clock::duration repeat_period_{};
 	HANDLE keyboard_ = nullptr;
 	HANDLE mouse_ = nullptr;
 	RECT output_{0, 0, 0, 0};

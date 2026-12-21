@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
-// shade.exe <-> shade-session, over the session process's stdin (service to
+// ghostd.exe <-> shade, over the session process's stdin (service to
 // session) and stdout (session to service). Frames as gdp-spec.md §3.1: a
 // u32 LE length, then the message. Never leaves the host.
 //
@@ -16,6 +16,7 @@ message ServiceToSession {
     SessionInit init = 1;  // first, exactly once
     SessionEnd end = 2;    // end the session; then the session process exits
     SessionInput input = 3;  // the session's input devices, now
+    SessionChannel channel = 4;  // a virtual channel TermService opened for the session
   }
 }
 
@@ -27,6 +28,17 @@ message ServiceToSession {
 message SessionInput {
   uint64 keyboard = 1;
   uint64 mouse = 2;
+}
+
+// One end of a static virtual channel TermService opened for the Windows
+// session (ghost-wrds's CreateVirtualChannel), as a handle in the session
+// process: a message-mode pipe, one PDU a message. Sent when the channel
+// opens, and again when the session is reconnected (a new channel); the
+// latest replaces any before it. "RDPDR" is drive redirection, which shows
+// the viewer's shared folders (gdp-spec.md §7.12) as \\tsclient\<name>.
+message SessionChannel {
+  string name = 1;
+  uint64 handle = 2;
 }
 
 message SessionInit {
@@ -61,6 +73,7 @@ message SessionToService {
     ViewerChanged viewer = 3;   // a viewer attached or left
     SessionResize resize = 4;   // the viewer wants the session this size
     SessionLogout logout = 5;   // the viewer asked to end the session; then it exits
+    SessionEnding ending = 6;   // why it is ending, as it stops; then it exits
   }
 }
 
@@ -85,7 +98,8 @@ message ViewerChanged {
 message SessionResize {
   uint32 width = 1;
   uint32 height = 2;
-  uint32 refresh_mhz = 3;  // 0: unchanged
+  uint32 refresh_mhz = 3;    // 0: unchanged
+  uint32 scale_percent = 4;  // DPI scale, 100-500; 0: unchanged
 }
 
 // The viewer sent LogoutRequest (gdp-spec.md §7.10): end the desktop
@@ -93,3 +107,11 @@ message SessionResize {
 // with SESSION_ENDED and exits; when it has, the service logs its Windows
 // session off.
 message SessionLogout {}
+
+// The code the session process closes its viewer with (gdp-spec.md §12),
+// sent as it stops, whatever stopped it: the service reports why the
+// session ended to Veil -- ENDED_BY_LOCAL_LOGIN as a LocalLoginTakeover
+// (gdp-spec.md §13.3).
+message SessionEnding {
+  uint32 code = 1;
+}

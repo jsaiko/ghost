@@ -3,7 +3,7 @@
 
 //! Which sessions are running, one per account, and starting new ones.
 //!
-//! A session is a shade-session process started with -S. This service
+//! A session is a shade process started with -S. This service
 //! sends it the session's secret and a port range on its stdin
 //! (proto/shade_control.proto), and it answers with the port it bound and
 //! its certificate's fingerprint, then reports viewers coming and going.
@@ -11,13 +11,17 @@
 //! service stopping) ends the session process.
 //!
 //! Where it runs is launch.rs's business: as the service, in the user's
-//! own Windows session; under `shade serve`, beside this process. As the
+//! own Windows session; under `ghostd serve`, beside this process. As the
 //! service, it has TermService connect that session to GDP through the RDS
 //! protocol provider (wrds.rs) -- a new one, or their disconnected one --
 //! and keeps that connection for as long as the session runs. A session of
 //! theirs under another protocol (the console, RDP, Horizon), which GDP
 //! can't reconnect, is logged out first if they agree, as Horizon does.
 //! There is no streaming a session where it's connected.
+//!
+//! Sessions starting and ending, and viewers coming and going, are
+//! broadcast as HostEvents: what a host joined to Veil reports to it
+//! (broker.rs, gdp-spec.md §13.3).
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -34,7 +38,7 @@ use crate::auth::Account;
 use crate::framing::{read_frame, write_frame};
 use crate::launch::{self, Killer, Writer};
 use crate::proto::control::{
-    service_to_session, session_to_service, ServiceToSession, SessionEnd, SessionInit, SessionInput,
+    service_to_session, session_to_service, ServiceToSession, SessionChannel, SessionEnd, SessionInit, SessionInput,
     SessionToService,
 };
 use crate::wrds;
@@ -46,6 +50,12 @@ const START_TIMEOUT: Duration = Duration::from_secs(20);
 pub const OTHER_PROTOCOL_SESSION: u32 = 25;
 pub const HOST_FULL: u32 = 31;
 pub const SESSION_START_FAILED: u32 = 32;
+
+/// gdp-spec.md §12 codes a session ends with, as shade reports it
+/// (SessionEnding).
+const SESSION_ENDED: u32 = 40;
+const ENDED_BY_LOCAL_LOGIN: u32 = 41;
+const TAKEN_OVER: u32 = 42;
 
 pub struct Session {
     pub id: String,
@@ -61,7 +71,7 @@ pub struct Session {
     /// Held open for the session's life; closing it asks the process to end.
     stdin: tokio::sync::Mutex<Option<Writer>>,
     killer: Killer,
-    /// The Windows session it runs in (none under `shade serve`).
+    /// The Windows session it runs in (none under `ghostd serve`).
     windows_session: Option<u32>,
     /// When ghost-wrds signed the user in for this session: its connection,
     /// which keeps their Windows session connected. Dropping it disconnects
@@ -101,6 +111,47 @@ impl Session {
         }
     }
 
+    /// Hands the session process each RDPDR channel ghost-wrds reports on
+    /// `rdpdr` (wrds::Link::rdpdr), the one open now first: shade plays the
+    /// RDP client's part in Windows' drive redirection, which shows the
+    /// viewer's shared folders. Until the Link goes.
+    fn follow_channels(self: &Arc<Self>, mut rdpdr: tokio::sync::watch::Receiver<Option<Arc<wrds::OwnedHandle>>>) {
+        let session = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let handle = rdpdr.borrow_and_update().clone();
+                let Some(s) = session.upgrade() else { return };
+                if let Some(handle) = handle {
+                    s.pass_channel("RDPDR", &handle).await;
+                }
+                drop(s);
+                if rdpdr.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Gives shade a copy of `handle`, one of this process's.
+    async fn pass_channel(&self, name: &str, handle: &wrds::OwnedHandle) {
+        let Some(target) = &self.handle_target else {
+            return;
+        };
+        let adopted = match target.adopt(std::process::id(), handle.value()) {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!("session {}: cannot pass it channel {name}: {e:#}", self.id);
+                return;
+            }
+        };
+        tracing::info!("session {}: passing it channel {name}", self.id);
+        let channel = SessionChannel { name: name.to_string(), handle: adopted };
+        let msg = ServiceToSession { msg: Some(service_to_session::Msg::Channel(channel)) };
+        if let Some(stdin) = self.stdin.lock().await.as_mut() {
+            let _ = write_frame(stdin, &msg).await;
+        }
+    }
+
     pub fn alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
     }
@@ -115,6 +166,27 @@ impl Session {
         let end = ServiceToSession { msg: Some(service_to_session::Msg::End(SessionEnd { code, message })) };
         let _ = write_frame(&mut stdin, &end).await;
     }
+}
+
+/// What happened to a session, for Veil (gdp-spec.md §13.3). `uid` is the
+/// account's RID, as in session tokens.
+#[derive(Clone, Debug, PartialEq)]
+pub enum HostEvent {
+    SessionStarted { uid: u32, username: String, session_type: String, started_at_unix: i64 },
+    LocalLoginTakeover { uid: u32, username: String },
+    SessionEnded { uid: u32, username: String, reason: String },
+    ViewerAttached { uid: u32, username: String },
+    ViewerDetached { uid: u32, username: String },
+}
+
+/// One running session, for a snapshot of them all.
+#[derive(Clone, Debug)]
+pub struct RunningSession {
+    pub uid: u32,
+    pub username: String,
+    pub session_type: String,
+    pub started_at_unix: i64,
+    pub viewer_attached: bool,
 }
 
 pub struct StartError {
@@ -141,7 +213,7 @@ const LOG_OUT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Where sessions start.
 pub enum LaunchMode {
-    /// Beside this process, as its user (`shade serve`).
+    /// Beside this process, as its user (`ghostd serve`).
     Child,
     /// In each user's Windows session, as SYSTEM (the service; launch.rs);
     /// their logs go to `log_dir`.
@@ -152,7 +224,7 @@ pub struct Config {
     pub session_exe: PathBuf,
     pub port_base: u16,
     pub port_count: u16,
-    /// Extra arguments for every shade-session (-v, -g, -b ...).
+    /// Extra arguments for every shade (-v, -g, -b ...).
     pub session_args: Vec<String>,
     pub mode: LaunchMode,
 }
@@ -162,6 +234,7 @@ pub struct Sessions {
     by_sid: Mutex<HashMap<String, Arc<Session>>>,
     /// One lock per account: two logins of one user never start two sessions.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    events: tokio::sync::broadcast::Sender<HostEvent>,
 }
 
 pub fn now_unix() -> i64 {
@@ -248,7 +321,37 @@ fn random_hex(bytes: usize) -> String {
 
 impl Sessions {
     pub fn new(config: Config) -> Arc<Self> {
-        Arc::new(Sessions { config, by_sid: Mutex::new(HashMap::new()), locks: Mutex::new(HashMap::new()) })
+        Arc::new(Sessions {
+            config,
+            by_sid: Mutex::new(HashMap::new()),
+            locks: Mutex::new(HashMap::new()),
+            events: tokio::sync::broadcast::channel(256).0,
+        })
+    }
+
+    /// Sessions starting and ending and viewers coming and going, from now on.
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<HostEvent> {
+        self.events.subscribe()
+    }
+
+    /// Every session running now.
+    pub fn snapshot(&self) -> Vec<RunningSession> {
+        let map = self.by_sid.lock().unwrap();
+        map.values()
+            .filter(|s| s.alive())
+            .map(|s| RunningSession {
+                uid: s.account.rid,
+                username: s.account.name.clone(),
+                session_type: s.session_type.clone(),
+                started_at_unix: s.started_at_unix,
+                viewer_attached: s.viewer_attached.load(Ordering::SeqCst),
+            })
+            .collect()
+    }
+
+    fn emit(&self, event: HostEvent) {
+        // No subscriber (no Veil) is no error.
+        let _ = self.events.send(event);
     }
 
     /// Ends every session: closes their channels, which tells each process
@@ -280,7 +383,7 @@ impl Sessions {
 
     /// The account's Windows session under another protocol (the console,
     /// RDP, Horizon), which starting their session logs out. None under
-    /// `shade serve`, which streams its own Windows session as it is.
+    /// `ghostd serve`, which streams its own Windows session as it is.
     pub fn other_protocol_session(&self, account: &Account) -> Option<launch::OtherProtocolSession> {
         match self.config.mode {
             LaunchMode::InSession { .. } => launch::other_protocol_session(account),
@@ -308,7 +411,7 @@ impl Sessions {
         let _held = lock.lock().await;
         if matches!(self.config.mode, LaunchMode::InSession { .. }) {
             if let Some(gone) = log_out_other_protocol(account, log_out_other).await? {
-                // A shade-session still in it (one whose Windows session the
+                // A shade still in it (one whose Windows session the
                 // console or another client took, not yet ended) went with
                 // it: let it be gone before starting another.
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -336,6 +439,7 @@ impl Sessions {
                             code: SESSION_START_FAILED,
                             message: format!("{e:#}"),
                         })?;
+                    let rdpdr = link.rdpdr();
                     let held = link.hold(format!("Windows session {reconnected} for {}", account.name));
                     if reconnected != windows_session {
                         // Signed in somewhere else: this session's process
@@ -349,9 +453,11 @@ impl Sessions {
                         });
                     }
                     *s.windows_connection.lock().unwrap() = Some(held);
+                    launch::gdp_sessions::remember(windows_session);
                     // The new connection's devices: the old ones went with
                     // the old connection.
                     s.pass_input_devices(devices).await;
+                    s.follow_channels(rdpdr);
                 }
             }
             return Ok(s);
@@ -378,6 +484,8 @@ impl Sessions {
         let mut signing_in = None;
         // Its keyboard and mouse, when ghost-wrds made them.
         let mut devices = wrds::InputDevices::default();
+        // Its RDPDR channel, when ghost-wrds opens one.
+        let mut rdpdr = None;
         let spawned = match &self.config.mode {
             LaunchMode::Child => launch::spawn_child(exe, args).map_err(|e| fail(e.to_string()))?,
             LaunchMode::InSession { log_dir } => {
@@ -404,6 +512,7 @@ impl Sessions {
                     // they're signed in to is worth starting in.
                     let (link, windows_session, made) =
                         sign_in(account, &request).await.map_err(|e| fail(format!("{e:#}")))?;
+                    rdpdr = Some(link.rdpdr());
                     windows_connection = Some(link.hold(label(windows_session)));
                     devices = made;
                     windows_session
@@ -416,6 +525,7 @@ impl Sessions {
                     let begun = wrds::begin_sign_in(&request).await.map_err(|e| fail(format!("{e:#}")))?;
                     let windows_session = begun.session_id;
                     devices = begun.devices;
+                    rdpdr = Some(begun.link.rdpdr());
                     windows_connection = Some(if begun.signed_in {
                         begun.link.hold(label(windows_session))
                     } else {
@@ -458,11 +568,11 @@ impl Sessions {
             })),
         };
         let handshake = async {
-            write_frame(&mut stdin, &init).await.map_err(|e| fail(format!("cannot reach shade-session: {e}")))?;
+            write_frame(&mut stdin, &init).await.map_err(|e| fail(format!("cannot reach shade: {e}")))?;
             tokio::time::timeout(START_TIMEOUT, read_frame::<SessionToService, _>(&mut stdout, 64 * 1024))
                 .await
-                .map_err(|_| fail("shade-session did not start in time".into()))?
-                .map_err(|e| fail(format!("shade-session ended while starting ({e:?})")))
+                .map_err(|_| fail("shade did not start in time".into()))?
+                .map_err(|e| fail(format!("shade ended while starting ({e:?})")))
         };
         let first = match handshake.await {
             Ok(f) => f,
@@ -479,12 +589,12 @@ impl Sessions {
             }
             _ => {
                 killer.kill();
-                return Err(fail("shade-session answered with something other than ready".into()));
+                return Err(fail("shade answered with something other than ready".into()));
             }
         };
         let Ok(port) = u16::try_from(ready.port) else {
             killer.kill();
-            return Err(fail("shade-session reported a bad port".into()));
+            return Err(fail("shade reported a bad port".into()));
         };
 
         let now = now_unix();
@@ -506,6 +616,12 @@ impl Sessions {
             handle_target,
         });
         self.by_sid.lock().unwrap().insert(account.sid.clone(), session.clone());
+        self.emit(HostEvent::SessionStarted {
+            uid: account.rid,
+            username: account.name.clone(),
+            session_type: session.session_type.clone(),
+            started_at_unix: now,
+        });
         tracing::info!(
             "started session {} for {} on port {} (pid {:?}, Windows session {})",
             session.id,
@@ -516,6 +632,15 @@ impl Sessions {
         );
 
         session.pass_input_devices(devices).await;
+        if let Some(rdpdr) = rdpdr {
+            session.follow_channels(rdpdr);
+        }
+        // Remembered as GDP's, for after a restart of this service; one
+        // still at Windows's sign-in screen once the user is signed in (it
+        // has no logon time before).
+        if session.windows_connection.lock().unwrap().is_some() && signing_in.is_none() {
+            launch::gdp_sessions::remember(spawned.windows_session);
+        }
 
         // Started at Windows's sign-in screen: end the session if Windows
         // doesn't sign the user in to it after all.
@@ -526,6 +651,7 @@ impl Sessions {
                 let why = match tokio::time::timeout(wrds::SIGN_IN_TIMEOUT, signing_in).await {
                     Ok(Ok(Ok(id))) if id == windows_session => {
                         tracing::info!("session {}: {} is signed in to Windows session {id}", s.id, s.account.name);
+                        launch::gdp_sessions::remember(id);
                         return;
                     }
                     Ok(Ok(Ok(id))) => format!(
@@ -551,10 +677,17 @@ impl Sessions {
         let s = session.clone();
         tokio::spawn(async move {
             let mut logout = false;
+            let mut ending = None;
             loop {
                 match read_frame::<SessionToService, _>(&mut stdout, 64 * 1024).await {
                     Ok(SessionToService { msg: Some(session_to_service::Msg::Viewer(v)) }) => {
                         s.viewer_attached.store(v.attached, Ordering::SeqCst);
+                        let (uid, username) = (s.account.rid, s.account.name.clone());
+                        this.emit(if v.attached {
+                            HostEvent::ViewerAttached { uid, username }
+                        } else {
+                            HostEvent::ViewerDetached { uid, username }
+                        });
                         s.last_active_unix.store(now_unix(), Ordering::SeqCst);
                         tracing::info!(
                             "session {}: viewer {}",
@@ -564,11 +697,20 @@ impl Sessions {
                     }
                     Ok(SessionToService { msg: Some(session_to_service::Msg::Resize(r)) }) => {
                         // Only a Windows session ghost-wrds connected can be
-                        // resized: `shade serve`'s own is its own size.
+                        // resized: `ghostd serve`'s own is its own size.
                         match s.windows_connection.lock().unwrap().as_ref() {
                             Some(held) => {
-                                tracing::info!("session {}: resizing to {}x{}", s.id, r.width, r.height);
-                                held.set_size(r.width, r.height, r.refresh_mhz / 1000);
+                                tracing::info!(
+                                    "session {}: resizing to {}x{} at {}",
+                                    s.id,
+                                    r.width,
+                                    r.height,
+                                    match r.scale_percent {
+                                        0 => "its scale".to_string(),
+                                        p => format!("{p}%"),
+                                    }
+                                );
+                                held.set_size(r.width, r.height, r.refresh_mhz / 1000, r.scale_percent);
                             }
                             None => tracing::debug!(
                                 "session {}: {}x{} asked for; its Windows session can't be resized",
@@ -582,6 +724,7 @@ impl Sessions {
                         tracing::info!("session {}: the viewer asked to end it", s.id);
                         logout = true;
                     }
+                    Ok(SessionToService { msg: Some(session_to_service::Msg::Ending(e)) }) => ending = Some(e.code),
                     Ok(_) => {}
                     Err(_) => break,
                 }
@@ -599,9 +742,17 @@ impl Sessions {
                         Ok(()) => tracing::info!("session {}: logged off Windows session {id}", s.id),
                         Err(e) => tracing::warn!("session {}: {e:#}", s.id),
                     },
-                    // Under `shade serve` it runs in this process's own
+                    // Under `ghostd serve` it runs in this process's own
                     // Windows session, which isn't the viewer's to end.
-                    None => tracing::info!("session {}: not logging off under shade serve", s.id),
+                    None => tracing::info!("session {}: not logging off under ghostd serve", s.id),
+                }
+            }
+            // Logged out, or under another protocol now: no longer GDP's.
+            // Kept otherwise (this service stopping, shade failing): the
+            // session is disconnected, for GDP to reconnect.
+            if logout || matches!(ending, Some(ENDED_BY_LOCAL_LOGIN | TAKEN_OVER)) {
+                if let Some(id) = s.windows_session {
+                    launch::gdp_sessions::forget(id);
                 }
             }
             s.alive.store(false, Ordering::SeqCst);
@@ -613,7 +764,59 @@ impl Sessions {
                 }
             }
             tracing::info!("session {} for {} ended (exit code {code:?})", s.id, s.account.name);
+            for event in end_events(s.account.rid, &s.account.name, logout, ending, &format!("exit code {code:?}")) {
+                this.emit(event);
+            }
         });
         Ok(session)
+    }
+}
+
+/// What Veil is told when a session ends: `logout` if the viewer asked
+/// for it, `ending` the code shade said it closed its viewer with, if it
+/// got to say, and `exited` how its process ended otherwise. A console
+/// login is a LocalLoginTakeover and then the SessionEnded, as the Linux
+/// ghostd reports it.
+fn end_events(uid: u32, username: &str, logout: bool, ending: Option<u32>, exited: &str) -> Vec<HostEvent> {
+    let mut events = Vec::new();
+    if ending == Some(ENDED_BY_LOCAL_LOGIN) {
+        events.push(HostEvent::LocalLoginTakeover { uid, username: username.to_string() });
+    }
+    let reason = match ending {
+        _ if logout => "logged out".to_string(),
+        Some(ENDED_BY_LOCAL_LOGIN) => "console login".to_string(),
+        Some(TAKEN_OVER) => "taken over by another client".to_string(),
+        Some(SESSION_ENDED) => "ended".to_string(),
+        Some(c) => format!("ended with code {c}"),
+        None => exited.to_string(),
+    };
+    events.push(HostEvent::SessionEnded { uid, username: username.to_string(), reason });
+    events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ended(reason: &str) -> HostEvent {
+        HostEvent::SessionEnded { uid: 1001, username: "ann".into(), reason: reason.into() }
+    }
+
+    #[test]
+    fn a_console_login_is_a_takeover_then_the_end() {
+        assert_eq!(
+            end_events(1001, "ann", false, Some(ENDED_BY_LOCAL_LOGIN), "exit code 0"),
+            vec![HostEvent::LocalLoginTakeover { uid: 1001, username: "ann".into() }, ended("console login")]
+        );
+    }
+
+    #[test]
+    fn other_ends_are_only_the_end() {
+        assert_eq!(end_events(1001, "ann", true, Some(SESSION_ENDED), "exit code 0"), vec![ended("logged out")]);
+        assert_eq!(end_events(1001, "ann", false, Some(TAKEN_OVER), "x"), vec![ended("taken over by another client")]);
+        assert_eq!(end_events(1001, "ann", false, Some(SESSION_ENDED), "x"), vec![ended("ended")]);
+        assert_eq!(end_events(1001, "ann", false, Some(32), "x"), vec![ended("ended with code 32")]);
+        // Killed before it could say.
+        assert_eq!(end_events(1001, "ann", false, None, "exit code 1"), vec![ended("exit code 1")]);
     }
 }

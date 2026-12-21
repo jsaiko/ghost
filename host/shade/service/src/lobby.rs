@@ -4,16 +4,23 @@
 //! The lobby (gdp-spec.md §4): one connection, one stream, a strict
 //! exchange. LobbyHello, a password round, SessionList, SessionOpen, and a
 //! Redirect to the user's session -- or a LobbyError and the same close code.
+//!
+//! On a host joined to Veil the same exchange also runs on login streams
+//! Veil opens over the host channel (broker.rs, gdp-spec.md §13.4), with
+//! Veil in the client's place.
 
+use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+use preauth::{Offense, Penalties, StartupSlot};
 use quinn::{Connection, RecvStream, SendStream, VarInt};
 use zeroize::Zeroizing;
 
 use crate::auth::{self, Account};
 use crate::framing::{read_frame, write_frame, FrameError, MAX_FRAME, MAX_PRE_AUTH_FRAME};
+use crate::proto::broker::LoginStreamOpen;
 use crate::proto::lobby::{
     lobby_envelope::Msg, AuthChallenge, AuthMethod, LobbyEnvelope, LobbyError, LobbyErrorCode, Redirect,
     SessionInfo, SessionList, SessionType,
@@ -27,14 +34,17 @@ const AUTH_DEADLINE: Duration = Duration::from_secs(120);
 const FAILURE_DELAY: Duration = Duration::from_secs(2);
 
 /// The one session type this host offers: the Windows desktop.
-const DESKTOP_TYPE: &str = "desktop";
-const DESKTOP_NAME: &str = "Windows desktop";
+pub const DESKTOP_TYPE: &str = "desktop";
+pub const DESKTOP_NAME: &str = "Windows desktop";
 
 pub struct Lobby {
     pub sessions: Arc<Sessions>,
-    /// Under `shade serve`, sessions start as this process's own user:
+    /// Under `ghostd serve`, sessions start as this process's own user:
     /// nobody else can be served. The service serves everyone.
     pub only_account: Option<Account>,
+    /// sshd's PerSourcePenalties (preauth): what a source address earns by
+    /// failing or abandoning a login, and whether it is refused for it.
+    pub penalties: Penalties,
 }
 
 /// Why the exchange ended early: the code to send and close with.
@@ -44,14 +54,20 @@ struct Fail {
     /// Before authentication a malformed or oversized frame ends the
     /// connection with no LobbyError (§4.4).
     send_message: bool,
+    /// What it earns the source address, if anything (sshd's keywords).
+    offense: Option<Offense>,
 }
 
 impl Fail {
     fn new(code: LobbyErrorCode, message: impl Into<String>) -> Self {
-        Fail { code, message: message.into(), send_message: true }
+        Fail { code, message: message.into(), send_message: true, offense: None }
     }
     fn silent(code: LobbyErrorCode) -> Self {
-        Fail { code, message: String::new(), send_message: false }
+        Fail { code, message: String::new(), send_message: false, offense: None }
+    }
+    fn offense(mut self, offense: Offense) -> Self {
+        self.offense = Some(offense);
+        self
     }
 }
 
@@ -75,16 +91,21 @@ async fn recv(stream: &mut RecvStream, max: usize) -> Result<Msg, Fail> {
 }
 
 impl Lobby {
-    pub async fn serve(self: Arc<Self>, conn: Connection) {
-        let peer = conn.remote_address();
+    /// A direct connection. `slot` is its MaxStartups place, held until
+    /// authentication is decided.
+    pub async fn serve(self: Arc<Self>, conn: Connection, slot: StartupSlot) {
+        let peer = gdpnet::canonical(conn.remote_address());
         let (mut tx, mut rx) = match conn.accept_bi().await {
             Ok(streams) => streams,
             Err(_) => return,
         };
-        let result = self.exchange(&mut tx, &mut rx, &peer.to_string(), peer.ip().to_canonical().to_string()).await;
+        let result = self.exchange(&mut tx, &mut rx, &peer.to_string(), peer.ip(), Some(slot)).await;
         let code = match result {
             Ok(()) => 0u32,
             Err(fail) => {
+                if let Some(offense) = fail.offense {
+                    self.penalties.penalise(peer.ip(), offense);
+                }
                 if fail.send_message {
                     let _ = send(
                         &mut tx,
@@ -104,17 +125,89 @@ impl Lobby {
         conn.close(VarInt::from_u32(code), b"");
     }
 
-    async fn exchange(&self, tx: &mut SendStream, rx: &mut RecvStream, peer: &str, client_ip: String) -> Result<(), Fail> {
-        let (account, password) = tokio::time::timeout(AUTH_DEADLINE, self.authenticate(tx, rx, peer))
+    /// One login Veil relays (§13.4): a LoginStreamOpen naming the client,
+    /// then the exchange above on this stream. Where a direct connection
+    /// would close with no LobbyError, the stream is reset with that code
+    /// instead, and the host channel stays up.
+    pub async fn serve_login_stream(self: Arc<Self>, mut tx: SendStream, mut rx: RecvStream) {
+        let opened = tokio::time::timeout(AUTH_DEADLINE, read_frame::<LoginStreamOpen, _>(&mut rx, MAX_PRE_AUTH_FRAME))
             .await
-            .map_err(|_| Fail::silent(LobbyErrorCode::LobbyErrorAuthFailed))??;
+            .map_err(|_| Fail::silent(LobbyErrorCode::LobbyErrorAuthFailed))
+            .and_then(|r| r.map_err(frame_fail));
+        let open = match opened {
+            Ok(open) => open,
+            Err(fail) => {
+                let _ = tx.reset(VarInt::from_u32(fail.code as u32));
+                return;
+            }
+        };
+        // Believed only because it comes over the authenticated host channel.
+        let Ok(ip) = open.forwarded_for.parse::<IpAddr>() else {
+            tracing::warn!("Veil sent an unparsable client address {:?}", open.forwarded_for);
+            let _ = tx.reset(VarInt::from_u32(LobbyErrorCode::LobbyErrorMalformedFrame as u32));
+            return;
+        };
+        let client_ip = ip.to_canonical();
+        let peer = format!("{client_ip} via Veil");
+        // Penalties go by the client's address as Veil reports it, never
+        // Veil's own, which would lock out everyone behind it.
+        if self.penalties.refuses(client_ip) {
+            tracing::info!("{peer}: refusing a penalised source");
+            let _ = send(
+                &mut tx,
+                Msg::Error(LobbyError {
+                    code: LobbyErrorCode::LobbyErrorAuthFailed as i32,
+                    message: "too many failed logins from your address; try again later".into(),
+                }),
+            )
+            .await;
+            let _ = tx.finish();
+            return;
+        }
+        match self.exchange(&mut tx, &mut rx, &peer, client_ip, None).await {
+            Ok(()) => {
+                let _ = tx.finish();
+            }
+            Err(fail) => {
+                if let Some(offense) = fail.offense {
+                    self.penalties.penalise(client_ip, offense);
+                }
+                if !fail.message.is_empty() {
+                    tracing::info!("{peer}: {:?}: {}", fail.code, fail.message);
+                }
+                if fail.send_message {
+                    let _ = send(&mut tx, Msg::Error(LobbyError { code: fail.code as i32, message: fail.message }))
+                        .await;
+                    let _ = tx.finish();
+                } else {
+                    let _ = tx.reset(VarInt::from_u32(fail.code as u32));
+                }
+            }
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), tx.stopped()).await;
+    }
+
+    async fn exchange(
+        &self,
+        tx: &mut SendStream,
+        rx: &mut RecvStream,
+        peer: &str,
+        client_ip: IpAddr,
+        slot: Option<StartupSlot>,
+    ) -> Result<(), Fail> {
+        let authenticated = tokio::time::timeout(AUTH_DEADLINE, self.authenticate(tx, rx, peer))
+            .await
+            .map_err(|_| Fail::silent(LobbyErrorCode::LobbyErrorAuthFailed).offense(Offense::GraceExceeded));
+        // Decided, either way: no longer an unauthenticated connection.
+        drop(slot);
+        let (account, password) = authenticated??;
 
         if let Some(only) = &self.only_account {
             if only.sid != account.sid {
                 return Err(Fail::new(
                     LobbyErrorCode::LobbyErrorSessionStartFailed,
                     format!(
-                        "this host serves only {} until shade is installed as a service",
+                        "this host serves only {} until ghostd is installed as a service",
                         only.name
                     ),
                 ));
@@ -179,7 +272,7 @@ impl Lobby {
 
         // The password stays only until the session is up: signing the
         // user in to Windows, if they have no session there, takes it.
-        let credentials = Credentials { password, client_address: client_ip };
+        let credentials = Credentials { password, client_address: client_ip.to_string() };
         let started = self.sessions.ensure(&account, &session_type, Some(&credentials), open.log_out_other).await;
         drop(credentials);
         let session = started.map_err(|e| {
@@ -214,9 +307,11 @@ impl Lobby {
         rx: &mut RecvStream,
         peer: &str,
     ) -> Result<(Account, Zeroizing<String>), Fail> {
-        let hello = match recv(rx, MAX_PRE_AUTH_FRAME).await? {
+        // Until a password has come, an end is sshd's "noauth"; a wrong one
+        // is "authfail". An out-of-date client is no offense.
+        let hello = match recv(rx, MAX_PRE_AUTH_FRAME).await.map_err(|f| f.offense(Offense::NoAuth))? {
             Msg::Hello(h) => h,
-            _ => return Err(Fail::silent(LobbyErrorCode::LobbyErrorMalformedFrame)),
+            _ => return Err(Fail::silent(LobbyErrorCode::LobbyErrorMalformedFrame).offense(Offense::NoAuth)),
         };
         if hello.protocol_version != gdp_wire_version() {
             return Err(Fail::new(
@@ -226,13 +321,15 @@ impl Lobby {
         }
         tracing::info!("{peer}: login for {:?} ({})", hello.username, hello.client_id);
         if hello.auth_method != AuthMethod::Password as i32 {
-            return Err(Fail::new(LobbyErrorCode::LobbyErrorAuthFailed, "authentication failed"));
+            return Err(Fail::new(LobbyErrorCode::LobbyErrorAuthFailed, "authentication failed").offense(Offense::NoAuth));
         }
 
-        send(tx, Msg::AuthChallenge(AuthChallenge { prompt: "Password: ".into(), echo_input: false })).await?;
-        let password = match recv(rx, MAX_PRE_AUTH_FRAME).await? {
+        send(tx, Msg::AuthChallenge(AuthChallenge { prompt: "Password: ".into(), echo_input: false }))
+            .await
+            .map_err(|f| f.offense(Offense::NoAuth))?;
+        let password = match recv(rx, MAX_PRE_AUTH_FRAME).await.map_err(|f| f.offense(Offense::NoAuth))? {
             Msg::AuthResponse(r) => Zeroizing::new(r.response),
-            _ => return Err(Fail::silent(LobbyErrorCode::LobbyErrorMalformedFrame)),
+            _ => return Err(Fail::silent(LobbyErrorCode::LobbyErrorMalformedFrame).offense(Offense::NoAuth)),
         };
 
         let name = hello.username.clone();
@@ -248,7 +345,7 @@ impl Lobby {
             }
             None => {
                 tokio::time::sleep(FAILURE_DELAY).await;
-                Err(Fail::new(LobbyErrorCode::LobbyErrorAuthFailed, "authentication failed"))
+                Err(Fail::new(LobbyErrorCode::LobbyErrorAuthFailed, "authentication failed").offense(Offense::AuthFail))
             }
         }
     }

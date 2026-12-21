@@ -1,17 +1,19 @@
 // SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! shade.exe: the service of shade, ghost's Windows host. Serves the GDP
+//! ghostd.exe: the service of ghost's Windows host. Serves the GDP
 //! lobby (gdp-spec.md §4): signs users in against Windows' accounts,
-//! starts or finds their session's shade-session, and redirects their
+//! starts or finds their session's shade, and redirects their
 //! client to it with a single-use token.
 //!
-//! `shade install` sets it up as the ghost-shade Windows service, which
+//! `ghostd install` sets it up as the ghostd Windows service, which
 //! starts each user's session agent in their own Windows session.
-//! `shade serve` runs it in a console instead, for development, serving
-//! only the account it runs as.
+//! `ghostd serve` runs it in a console instead, for development, serving
+//! only the account it runs as. `ghostd join` joins it to a Veil broker,
+//! which it then keeps a channel to (broker.rs).
 
 mod auth;
+mod broker;
 mod cert;
 mod framing;
 mod launch;
@@ -22,6 +24,9 @@ mod token;
 mod wrds;
 
 pub mod proto {
+    pub mod broker {
+        include!(concat!(env!("OUT_DIR"), "/ghost.broker.rs"));
+    }
     pub mod lobby {
         include!(concat!(env!("OUT_DIR"), "/gdp.lobby.rs"));
     }
@@ -31,7 +36,6 @@ pub mod proto {
 }
 
 use std::future::Future;
-use std::net::{Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,7 +45,7 @@ use clap::{Args, Parser, Subcommand};
 use quinn::crypto::rustls::QuicServerConfig;
 
 #[derive(Parser)]
-#[command(name = "shade", about = "ghost's Windows host: the GDP lobby and session starter")]
+#[command(name = "ghostd", about = "ghost's Windows host: the GDP lobby and session starter")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -59,16 +63,36 @@ pub struct ServeArgs {
     pub session_port_base: u16,
     #[arg(long, default_value_t = 64)]
     pub session_ports: u16,
-    /// shade-session.exe; default: next to this executable.
+    /// shade.exe; default: next to this executable.
     #[arg(long)]
     pub session_exe: Option<PathBuf>,
     /// Where the host certificate lives; default: %LOCALAPPDATA%\ghost\shade
     /// for `serve`, %ProgramData%\ghost\shade for the service.
     #[arg(long)]
     pub state_dir: Option<PathBuf>,
-    /// Extra arguments for each shade-session, e.g. "-v" or "-b 30".
+    /// sshd's MaxStartups for the lobby's unauthenticated connections:
+    /// "start:rate:full" or "N" (default 10:30:100).
+    #[arg(long, value_parser = check_max_startups)]
+    pub max_startups: Option<String>,
+    /// sshd's PerSourcePenalties: "no", "yes", or keyword:time items
+    /// (authfail, noauth, grace-exceeded, max, min), comma-separated.
+    #[arg(long, value_parser = check_penalties)]
+    pub per_source_penalties: Option<String>,
+    /// Extra arguments for each shade, e.g. "-v" or "-b 30".
     #[arg(long, allow_hyphen_values = true, num_args = 1..)]
     pub session_args: Vec<String>,
+}
+
+// The two preauth settings are kept as written, so the service's command
+// line carries them as given; clap checks them here.
+fn check_max_startups(s: &str) -> Result<String> {
+    s.parse::<preauth::MaxStartups>()?;
+    Ok(s.to_string())
+}
+
+fn check_penalties(s: &str) -> Result<String> {
+    preauth::PenaltyConfig::default().apply_overrides(s)?;
+    Ok(s.to_string())
 }
 
 impl ServeArgs {
@@ -87,6 +111,18 @@ impl ServeArgs {
         (self.session_port_base, self.session_port_base + (self.session_ports - 1))
     }
 
+    pub fn max_startups(&self) -> preauth::MaxStartups {
+        self.max_startups.as_deref().and_then(|s| s.parse().ok()).unwrap_or_default()
+    }
+
+    pub fn penalties(&self) -> preauth::PenaltyConfig {
+        let mut cfg = preauth::PenaltyConfig::default();
+        if let Some(s) = &self.per_source_penalties {
+            let _ = cfg.apply_overrides(s); // checked when parsed
+        }
+        cfg
+    }
+
     /// The arguments the installed service runs with: these settings, with
     /// the installed paths left to their defaults.
     pub fn service_cli(&self) -> Vec<String> {
@@ -98,6 +134,13 @@ impl ServeArgs {
             "--session-ports".into(),
             self.session_ports.to_string(),
         ];
+        if let Some(s) = &self.max_startups {
+            out.extend(["--max-startups".into(), s.clone()]);
+        }
+        if let Some(s) = &self.per_source_penalties {
+            out.extend(["--per-source-penalties".into(), s.clone()]);
+        }
+        // Last: it takes every argument after it.
         if !self.session_args.is_empty() {
             out.push("--session-args".into());
             out.extend(self.session_args.iter().cloned());
@@ -110,7 +153,7 @@ impl ServeArgs {
 enum Command {
     /// Serve the lobby in this console, for the account it runs as only.
     Serve(ServeArgs),
-    /// Install (or update) the ghost-shade service and start it. Needs an
+    /// Install (or update) the ghostd service and start it. Needs an
     /// elevated prompt.
     Install(ServeArgs),
     /// Stop and remove the service, its programs and firewall rules; the
@@ -131,13 +174,41 @@ enum Command {
     /// Start a session for the account this runs as, as the lobby does
     /// after a sign-in, print a token for it, and keep it up for a while.
     /// For testing the session start and tokens without a password: it
-    /// can do nothing running shade-session by hand couldn't.
+    /// can do nothing running shade by hand couldn't.
     SessionTest {
         /// How long to keep the session up.
         #[arg(long, default_value_t = 30)]
         seconds: u64,
         #[command(flatten)]
         serve: ServeArgs,
+    },
+    /// Join this host to a Veil broker (gdp-spec.md §13.2), with a token
+    /// from Veil's admin UI. Needs an elevated prompt (the service's
+    /// certificate); restart the service afterwards.
+    Join {
+        /// Veil's lobby: host or host:port (default port 4442).
+        veil: String,
+        /// The join token: <id>.<secret>:sha256:<fingerprint>.
+        #[arg(long)]
+        token: String,
+        /// Where clients reach this host's sessions directly (default: its
+        /// DNS name).
+        #[arg(long)]
+        address: Option<String>,
+        /// Accept logins only through Veil: no lobby listener of its own.
+        #[arg(long)]
+        broker_only: bool,
+        /// Join even though this host already is.
+        #[arg(long)]
+        force: bool,
+        /// The state directory (default: the service's).
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    /// Tell Veil to forget this host, and stop joining it.
+    Leave {
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
     },
     /// The RDS protocol provider, ghost-wrds: GDP sessions TermService
     /// creates, with no RDP or console session to start from.
@@ -152,7 +223,7 @@ enum WrdsCommand {
     /// Install ghost-wrds.dll and register it with TermService (which
     /// loads it when it next starts). Needs an elevated prompt.
     Install {
-        /// The DLL to install (default: beside shade.exe, or the installed one).
+        /// The DLL to install (default: beside ghostd.exe, or the installed one).
         #[arg(long)]
         dll: Option<PathBuf>,
     },
@@ -177,7 +248,7 @@ pub enum Mode {
     /// In a console, as the developer's account: serves that account only,
     /// starting its session beside this process.
     Console,
-    /// As the ghost-shade service, LocalSystem: serves every account that
+    /// As the ghostd service, LocalSystem: serves every account that
     /// has a Windows session here, starting the agent in it.
     Service,
 }
@@ -189,16 +260,6 @@ fn user_state_dir() -> PathBuf {
 
 fn host_name() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "localhost".into())
-}
-
-/// A dual-stack UDP socket: IPv6 and, mapped, IPv4 (Windows defaults to
-/// IPv6-only).
-fn bind_dual_stack(port: u16) -> Result<std::net::UdpSocket> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-    socket.set_only_v6(false)?;
-    socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)).into())?;
-    Ok(socket.into())
 }
 
 fn server_config(cert: &cert::HostCert) -> Result<quinn::ServerConfig> {
@@ -229,7 +290,7 @@ fn server_config(cert: &cert::HostCert) -> Result<quinn::ServerConfig> {
 fn session_exe(args: &ServeArgs) -> Result<PathBuf> {
     let exe = match &args.session_exe {
         Some(p) => p.clone(),
-        None => std::env::current_exe()?.with_file_name("shade-session.exe"),
+        None => std::env::current_exe()?.with_file_name("shade.exe"),
     };
     if !exe.exists() {
         bail!("{} not found (--session-exe)", exe.display());
@@ -248,14 +309,20 @@ pub async fn serve(args: ServeArgs, mode: Mode, stop: impl Future<Output = ()>) 
     if mode == Mode::Service {
         service::create_private_dir(&state_dir)?;
     }
-    let cert = cert::load_or_create(&state_dir, &host_name())?;
-    let socket = bind_dual_stack(args.port).with_context(|| format!("binding UDP port {}", args.port))?;
-    let endpoint = quinn::Endpoint::new(
-        quinn::EndpointConfig::default(),
-        Some(server_config(&cert)?),
-        socket,
-        Arc::new(quinn::TokioRuntime),
-    )?;
+    let cert = Arc::new(cert::load_or_create(&state_dir, &host_name())?);
+    let broker = broker::BrokerConfig::load(&state_dir)?;
+    // broker_only: no lobby listener at all, so every login comes through Veil.
+    let endpoint = match &broker {
+        Some(b) if b.broker_only => {
+            tracing::info!("broker_only: no lobby listener; logins come through Veil");
+            None
+        }
+        // Dual-stack: IPv6 and, mapped, IPv4 (Windows defaults to IPv6-only).
+        _ => Some(
+            gdpnet::bind_dual_stack(args.port, quinn::EndpointConfig::default(), Some(server_config(&cert)?))
+                .with_context(|| format!("binding UDP port {}", args.port))?,
+        ),
+    };
 
     let (launch_mode, only_account) = match mode {
         Mode::Console => {
@@ -291,18 +358,45 @@ pub async fn serve(args: ServeArgs, mode: Mode, stop: impl Future<Output = ()>) 
             mode: launch_mode,
         }),
         only_account,
+        penalties: preauth::Penalties::new(args.penalties()),
     });
+    let startups = preauth::StartupLimiter::new(args.max_startups());
+    if let Some(b) = broker {
+        tracing::info!("joined to Veil at {} as device {}", b.address, b.device_id);
+        tokio::spawn(broker::run(b, cert.clone(), lobby.clone()));
+    }
 
     tokio::pin!(stop);
     loop {
         tokio::select! {
-            incoming = endpoint.accept() => {
+            incoming = async { match &endpoint { Some(e) => e.accept().await, None => std::future::pending().await } } => {
                 let Some(incoming) = incoming else { break };
+                // Every refusal here happens before the handshake: no
+                // crypto, no password check (preauth, as the Linux ghostd).
+                let source = gdpnet::canonical(incoming.remote_address());
+                if lobby.penalties.refuses(source.ip()) {
+                    tracing::debug!("{source}: refusing a penalised source");
+                    incoming.refuse();
+                    continue;
+                }
+                // Under load, a client proves its address (one extra round
+                // trip) before it may take a MaxStartups slot.
+                if startups.under_pressure() && !incoming.remote_address_validated() && incoming.may_retry() {
+                    if let Err(e) = incoming.retry() {
+                        e.into_incoming().ignore();
+                    }
+                    continue;
+                }
+                let Some(slot) = startups.try_acquire() else {
+                    tracing::warn!("{source}: dropping a connection, too many unauthenticated (--max-startups)");
+                    incoming.refuse();
+                    continue;
+                };
                 let lobby = lobby.clone();
                 tokio::spawn(async move {
                     match incoming.await {
-                        Ok(conn) => lobby.serve(conn).await,
-                        Err(e) => tracing::debug!("handshake failed: {e}"),
+                        Ok(conn) => lobby.serve(conn, slot).await,
+                        Err(e) => tracing::debug!("{source}: handshake failed: {e}"),
                     }
                 });
             }
@@ -311,7 +405,9 @@ pub async fn serve(args: ServeArgs, mode: Mode, stop: impl Future<Output = ()>) 
     }
     tracing::info!("stopping");
     lobby.sessions.shutdown(Duration::from_secs(5)).await;
-    endpoint.close(0u32.into(), b"");
+    if let Some(endpoint) = endpoint {
+        endpoint.close(0u32.into(), b"");
+    }
     Ok(())
 }
 
@@ -367,11 +463,11 @@ fn init_console_logging() {
         .init();
 }
 
-/// The service logs to %ProgramData%\ghost\shade\shade.log.
+/// The service logs to %ProgramData%\ghost\shade\ghostd.log.
 fn init_service_logging() -> Result<()> {
     let dir = service::state_dir();
     service::create_private_dir(&dir)?;
-    let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("shade.log"))?;
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("ghostd.log"))?;
     tracing_subscriber::fmt()
         .with_env_filter(log_filter())
         .with_ansi(false)
@@ -400,6 +496,19 @@ fn main() -> Result<()> {
                     Command::Install(args) => service::install(&args),
                     Command::Uninstall => service::uninstall(),
                     Command::SessionTest { seconds, serve } => session_test(seconds, serve).await,
+                    Command::Join { veil, token, address, broker_only, force, state_dir } => {
+                        let dir = state_dir.unwrap_or_else(service::state_dir);
+                        service::create_private_dir(&dir)?;
+                        let cert = cert::load_or_create(&dir, &host_name())
+                            .with_context(|| format!("the host certificate in {} (elevated prompt?)", dir.display()))?;
+                        broker::join(&dir, &cert, &veil, &token, address, broker_only, force).await
+                    }
+                    Command::Leave { state_dir } => {
+                        let dir = state_dir.unwrap_or_else(service::state_dir);
+                        let cert = cert::load_or_create(&dir, &host_name())
+                            .with_context(|| format!("the host certificate in {} (elevated prompt?)", dir.display()))?;
+                        broker::leave(&dir, &cert).await
+                    }
                     Command::Wrds { action } => match action {
                         WrdsCommand::Install { dll } => wrds::install(dll),
                         WrdsCommand::Uninstall => wrds::uninstall(),

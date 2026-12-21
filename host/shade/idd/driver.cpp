@@ -9,7 +9,7 @@
 //
 // It gives the session one monitor, the size the session should be, and
 // takes the frames Windows composes for it -- so the session has a display
-// output, and shade-session, inside it, captures it with Desktop
+// output, and shade, inside it, captures it with Desktop
 // Duplication as it would a console's. (Encoding straight from the swap
 // chain here, which would save that copy, can come later.)
 //
@@ -31,8 +31,10 @@
 #include <d3d11.h>
 #include <dxgi1_5.h>
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -133,7 +135,7 @@ public:
     SwapChainWorker& operator=(const SwapChainWorker&) = delete;
 
     // Has the monitor's pointer passed to the driver rather than drawn into
-    // the frames: the viewer draws the pointer itself (shade-session sends
+    // the frames: the viewer draws the pointer itself (shade sends
     // its shape and position), and a second, older copy in the picture
     // trails it. Windows forgets this with each new swap chain.
     void setup_hardware_cursor()
@@ -272,6 +274,8 @@ struct DeviceContext {
     SwapChainWorker* worker;
     // The session's size: the first mode offered, and the one set.
     Size size;
+    // Its DPI scale in percent, a hint Windows may override.
+    UINT scale;
 };
 WDF_DECLARE_CONTEXT_TYPE(DeviceContext);
 
@@ -357,32 +361,48 @@ NTSTATUS apply_layout(DeviceContext* ctx)
     path.Rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
     path.RefreshRate = {kRefresh, 1};
     path.VSyncFreqDivider = 1;
-    path.MonitorScaleFactor = 100;
+    // A hint, as an RDP client's desktop scale factor is: Windows keeps the
+    // session's DPI configuration valid, and may pick another.
+    path.MonitorScaleFactor = ctx->scale;
     IDARG_IN_ADAPTERDISPLAYCONFIGUPDATE update{};
     update.PathCount = 1;
     update.pPaths = &path;
     NTSTATUS status = IddCxAdapterDisplayConfigUpdate(ctx->adapter, &update);
-    log(L"layout %lux%lu: 0x%08lx", ctx->size.width, ctx->size.height, status);
+    log(L"layout %lux%lu at %u%%: 0x%08lx", ctx->size.width, ctx->size.height, ctx->scale, status);
     return status;
 }
 
 // IOCTL_GHOST_IDD_SET_SIZE: offers the new size first, then lays the
-// session out at it.
+// session out at it and its scale. The scale alone needs only the layout.
 NTSTATUS set_size(DeviceContext* ctx, const GhostIddSize& want)
 {
     if (!ghost_idd_size_ok(want.width, want.height)) {
         return STATUS_INVALID_PARAMETER;
     }
+    const UINT scale = want.scale_percent == 0
+                           ? ctx->scale
+                           : (std::clamp<UINT>)(want.scale_percent, kGhostIddMinScale, kGhostIddMaxScale);
     if (!ctx->monitor) {
-        // Before the monitor arrives: it arrives at this size.
+        // Before the monitor arrives: it arrives at this size and scale.
         ctx->size = {want.width, want.height};
+        ctx->scale = scale;
         return STATUS_SUCCESS;
     }
-    if (want.width == ctx->size.width && want.height == ctx->size.height) {
+    const bool resize = want.width != ctx->size.width || want.height != ctx->size.height;
+    if (!resize && scale == ctx->scale) {
         return STATUS_SUCCESS;
     }
     const Size previous = ctx->size;
+    const UINT previous_scale = ctx->scale;
     ctx->size = {want.width, want.height};
+    ctx->scale = scale;
+    if (!resize) {
+        NTSTATUS status = apply_layout(ctx);
+        if (!NT_SUCCESS(status)) {
+            ctx->scale = previous_scale;
+        }
+        return status;
+    }
     IDDCX_TARGET_MODE modes[kMaxModes];
     IDARG_IN_UPDATEMODES update{};
     update.Reason = IDDCX_UPDATE_REASON_OTHER;
@@ -396,6 +416,7 @@ NTSTATUS set_size(DeviceContext* ctx, const GhostIddSize& want)
     }
     if (!NT_SUCCESS(status)) {
         ctx->size = previous;
+        ctx->scale = previous_scale;
     }
     return status;
 }
@@ -436,6 +457,7 @@ NTSTATUS device_add(WDFDRIVER, PWDFDEVICE_INIT init)
     DeviceContext* ctx = WdfObjectGet_DeviceContext(device);
     *ctx = {};
     ctx->size = kModes[0];
+    ctx->scale = kGhostIddMinScale;
     status = IddCxDeviceInitialize(device);
     log(L"device added (IddCxDeviceInitialize: 0x%08lx)", status);
     return status;
@@ -502,11 +524,15 @@ void device_io_control(WDFDEVICE device, WDFREQUEST request, size_t output_lengt
         WdfRequestComplete(request, STATUS_NOT_SUPPORTED);
         return;
     }
-    GhostIddSize* want = nullptr;
-    NTSTATUS status = WdfRequestRetrieveInputBuffer(request, sizeof *want, reinterpret_cast<PVOID*>(&want), nullptr);
+    void* buffer = nullptr;
+    size_t length = 0;
+    NTSTATUS status = WdfRequestRetrieveInputBuffer(request, kGhostIddSizeMinLength, &buffer, &length);
     if (NT_SUCCESS(status)) {
-        status = set_size(WdfObjectGet_DeviceContext(device), *want);
-        log(L"set size %ux%u: 0x%08lx", want->width, want->height, status);
+        // An older ghost-wrds's has no scale_percent: 0, which keeps the scale.
+        GhostIddSize want{};
+        memcpy(&want, buffer, (std::min)(length, sizeof want));
+        status = set_size(WdfObjectGet_DeviceContext(device), want);
+        log(L"set size %ux%u at %u%%: 0x%08lx", want.width, want.height, want.scale_percent, status);
     }
     WdfRequestComplete(request, status);
 }

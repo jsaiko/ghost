@@ -3,12 +3,12 @@
 
 // ghost-wrds.dll: an RDS protocol provider, loaded by TermService for the
 // GDP-Tcp WinStation. It makes GDP a way into Windows sessions, as RDP and
-// Horizon are: shade.exe asks it for a user's session, and TermService
+// Horizon are: ghostd.exe asks it for a user's session, and TermService
 // creates and signs in to one (or reconnects their disconnected one), with
 // no RDP client or console involved.
 //
-// Registration (the CLSID and the WinStation) is shade.exe's job:
-// `shade wrds install` (service/src/wrds.rs).
+// Registration (the CLSID and the WinStation) is ghostd.exe's job:
+// `ghostd wrds install` (service/src/wrds.rs).
 
 #include <windows.h>
 

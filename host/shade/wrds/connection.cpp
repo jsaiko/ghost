@@ -4,6 +4,7 @@
 #include "connection.hpp"
 
 #include <wtsdefs.h>
+#include <sddl.h>
 
 #include <atomic>
 #include <cstdarg>
@@ -95,6 +96,9 @@ Connection::Connection(std::shared_ptr<PipeLink> link, ClientRequest request)
 Connection::~Connection()
 {
     WRDS_LOG(L"connection %u: released", id_);
+    for (HANDLE h : channel_ends_) {
+        CloseHandle(h);
+    }
     if (idd_driver_) {
         CloseHandle(idd_driver_);
     }
@@ -118,7 +122,7 @@ template <class T>
 void Connection::fill_common(T& s, unsigned groups) const
 {
     if (groups & kGroupCredentials) {
-        // Sign in with the credentials shade.exe already checked: no prompt.
+        // Sign in with the credentials ghostd.exe already checked: no prompt.
         s.fInheritAutoLogon = TRUE;
         s.fPromptForPassword = FALSE;
         s.fUsingSavedCreds = FALSE;
@@ -142,6 +146,12 @@ void Connection::fill_common(T& s, unsigned groups) const
         s.ColorDepth = 32;
         s.HRes = static_cast<USHORT>(request_.width ? request_.width : 1920);
         s.VRes = static_cast<USHORT>(request_.height ? request_.height : 1080);
+        // The features a client turns on, as an RDP client's experience
+        // settings do. Font smoothing is opt-in: without it Windows draws
+        // the session's text with no anti-aliasing at all, which lossless
+        // refinement then shows exactly. Composition is always on since
+        // Windows 8, but asked for as RDP clients do.
+        s.PerformanceFlags = WTS_PERF_ENABLE_FONT_SMOOTHING | WTS_PERF_ENABLE_DESKTOP_COMPOSITION;
     }
 
     if (groups & kGroupInput) {
@@ -159,9 +169,11 @@ void Connection::fill_common(T& s, unsigned groups) const
     }
 
     if (groups & kGroupRedirection) {
-        // No RDP device redirection: GDP carries what it supports itself.
+        // No RDP device redirection, GDP carrying what it supports itself,
+        // but drives: the viewer's shared folders reach the session
+        // through Windows' own drive redirection (CreateVirtualChannel).
         s.fDisableCpm = TRUE;
-        s.fDisableCdm = TRUE;
+        s.fDisableCdm = !config::drive_redirection();
         s.fDisableCcm = TRUE;
         s.fDisableLPT = TRUE;
         s.fDisableClip = TRUE;
@@ -347,7 +359,7 @@ HRESULT Connection::GetInputHandles(HANDLE_PTR* keyboard, HANDLE_PTR* mouse, HAN
     }
     *keyboard = *mouse = *beep = 0;
     // The session's keyboard and mouse (input_devices.hpp), for TermService
-    // to give the session, and their control handles for shade.exe, which
+    // to give the session, and their control handles for ghostd.exe, which
     // sends the viewer's input through them.
     unsigned long session = session_id_.load();
 #ifdef WRDS_NO_INPUT_DEVICES
@@ -421,7 +433,7 @@ HRESULT Connection::SessionArbitrationEnumeration(HANDLE_PTR token, BOOL single_
     (void)session_ids;
     // TermService's own arbitration reconnects a session GDP connected
     // before, but never one RDP or the console did: it signs the user in to
-    // a second session instead, which is why shade.exe offers to log those
+    // a second session instead, which is why ghostd.exe offers to log those
     // out (gdp-spec.md §4.6), as Horizon does. Naming the session here isn't
     // possible: TermService passes no array and *count 0, and answering a
     // count crashes it.
@@ -487,7 +499,7 @@ HRESULT Connection::GetLastInputTime(ULONG64* time)
     // information (qwinsta, quser, WTSQuerySessionInformation's
     // WTSConnectState ...), and fails them all with
     // ERROR_CALL_NOT_IMPLEMENTED without it. A GDP viewer's input reaches
-    // the session through shade-session, not here, so: now, never idle --
+    // the session through shade, not here, so: now, never idle --
     // rather than idle since the connection, which an idle-time limit
     // would disconnect someone at work for.
     if (!time) {
@@ -506,13 +518,84 @@ HRESULT Connection::SetErrorInfo(ULONG error)
     return S_OK;
 }
 
+namespace {
+
+// A connected pipe pair for one virtual channel: `server`, for TermService,
+// and `client`, shade's, both overlapped, one message a PDU unless
+// ChannelByteMode. Unnamed in effect: a random name, one instance, and
+// connected before this returns, so nobody else can open it.
+bool make_channel_pipe(unsigned connection, HANDLE& server, HANDLE& client, std::wstring& error)
+{
+    server = client = INVALID_HANDLE_VALUE;
+    LARGE_INTEGER counter;
+    QueryPerformanceCounter(&counter);
+    wchar_t name[128];
+    swprintf_s(name, L"\\\\.\\pipe\\ghost-wrds-channel-%lu-%u-%llx", GetCurrentProcessId(), connection,
+               static_cast<unsigned long long>(counter.QuadPart));
+    const bool bytes = config::channel_byte_mode();
+    const DWORD mode = bytes ? (PIPE_TYPE_BYTE | PIPE_READMODE_BYTE) : (PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE);
+    // This process's own account, and SYSTEM, which duplicates shade's end.
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;SY)(A;;GA;;;OW)", SDDL_REVISION_1, &sd,
+                                                              nullptr)) {
+        error = L"cannot build the channel pipe's security descriptor";
+        return false;
+    }
+    SECURITY_ATTRIBUTES sa{sizeof sa, sd, FALSE};
+    server = CreateNamedPipeW(name,
+                              PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                              mode | PIPE_REJECT_REMOTE_CLIENTS, 1, 64 * 1024, 64 * 1024, 0, &sa);
+    DWORD create_error = GetLastError();
+    LocalFree(sd);
+    if (server == INVALID_HANDLE_VALUE) {
+        error = L"CreateNamedPipe failed: " + std::to_wstring(create_error);
+        return false;
+    }
+    client = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    if (client == INVALID_HANDLE_VALUE) {
+        error = L"opening the channel pipe failed: " + std::to_wstring(GetLastError());
+        CloseHandle(server);
+        server = INVALID_HANDLE_VALUE;
+        return false;
+    }
+    DWORD read_mode = bytes ? PIPE_READMODE_BYTE : PIPE_READMODE_MESSAGE;
+    SetNamedPipeHandleState(client, &read_mode, nullptr, nullptr);
+    return true;
+}
+
+}  // namespace
+
 HRESULT Connection::CreateVirtualChannel(CHAR* endpoint, BOOL is_static, ULONG priority, ULONG_PTR* channel)
 {
-    trace(L"CreateVirtualChannel(%S, static %d, priority %lu): not implemented", endpoint ? endpoint : "", is_static,
-          priority);
-    if (channel) {
-        *channel = 0;
+    if (!channel) {
+        return E_POINTER;
     }
+    *channel = 0;
+    const char* name = endpoint ? endpoint : "";
+    // Drive redirection: Windows' own RDPDR server (UmRdpService and
+    // rdpdr.sys) on one end, shade, which plays the RDP client's part
+    // with the viewer's shared folders, on the other.
+    if (is_static && _stricmp(name, "RDPDR") == 0 && config::drive_redirection()) {
+        HANDLE server = INVALID_HANDLE_VALUE;
+        HANDLE client = INVALID_HANDLE_VALUE;
+        std::wstring error;
+        if (!make_channel_pipe(id_, server, client, error)) {
+            trace(L"CreateVirtualChannel(%S): %s", name, error.c_str());
+            return E_FAIL;
+        }
+        {
+            std::lock_guard<std::mutex> lock(channel_mutex_);
+            channel_ends_.push_back(client);
+        }
+        FrameWriter f(kVirtualChannel);
+        f.str(L"RDPDR");
+        f.u32(HandleToULong(client));
+        link_->send(f);
+        trace(L"CreateVirtualChannel(%S, static %d, priority %lu): a pipe for shade", name, is_static, priority);
+        *channel = reinterpret_cast<ULONG_PTR>(server);
+        return S_OK;
+    }
+    trace(L"CreateVirtualChannel(%S, static %d, priority %lu): not implemented", name, is_static, priority);
     return E_NOTIMPL;
 }
 
@@ -602,12 +685,13 @@ HRESULT Connection::OnDriverUnload(ULONG session_id)
     return S_OK;
 }
 
-void Connection::set_size(uint32_t width, uint32_t height, uint32_t refresh_hz)
+void Connection::set_size(uint32_t width, uint32_t height, uint32_t refresh_hz, uint32_t scale_percent)
 {
     std::lock_guard<std::mutex> lock(idd_mutex_);
     want_width_ = width;
     want_height_ = height;
     want_refresh_ = refresh_hz;
+    want_scale_ = scale_percent;
     send_size_locked();
 }
 
@@ -617,12 +701,13 @@ void Connection::send_size_locked()
         return;
     }
     // Only ghost-idd knows this IOCTL; another IDD (RdpIdd) refuses it.
-    GhostIddSize size{want_width_, want_height_, want_refresh_};
+    GhostIddSize size{want_width_, want_height_, want_refresh_, want_scale_};
     DWORD returned = 0;
     if (DeviceIoControl(idd_driver_, IOCTL_GHOST_IDD_SET_SIZE, &size, sizeof size, nullptr, 0, &returned, nullptr)) {
-        trace(L"display: %ux%u", size.width, size.height);
+        trace(L"display: %ux%u at %u%%", size.width, size.height, size.scale_percent);
     } else {
-        trace(L"display: %ux%u refused (error %lu)", size.width, size.height, GetLastError());
+        trace(L"display: %ux%u at %u%% refused (error %lu)", size.width, size.height, size.scale_percent,
+              GetLastError());
     }
 }
 
@@ -655,7 +740,7 @@ HRESULT Connection::RedirectMessage(LPCWSTR caption, LPCWSTR message, UINT type,
     trace(L"LogonUI message (type %u): %s: %s", type, caption ? caption : L"", message ? message : L"");
     // An error before the user is signed in ("The requested session access
     // is denied" for someone the WinStation won't take): nobody sees the
-    // session's LogonUI, so pass it to shade.exe, which ends the sign-in
+    // session's LogonUI, so pass it to ghostd.exe, which ends the sign-in
     // with it, and dismiss it, rather than leave it up until TermService
     // gives up 30 seconds later.
     const bool error = (type & MB_ICONMASK) == MB_ICONERROR;

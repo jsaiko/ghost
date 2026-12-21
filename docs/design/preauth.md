@@ -6,8 +6,10 @@ defaults. It runs unprivileged, and PAM runs in a separate process
 ([authentication](login-and-sessions.md#authentication)); these limits
 are what stands between the network and that process. The same code
 (the `preauth` crate) protects veild's lobby, host channel, thin-client
-channel and web sign-in. Settings are in `[auth]` of ghostd.toml and
-veild.toml.
+channel and web sign-in, and the Windows host's lobby (`ghostd.exe`,
+MaxStartups and PerSourcePenalties only). Settings are in `[auth]` of
+ghostd.toml and veild.toml; on Windows, `--max-startups` and
+`--per-source-penalties`.
 
 | Key | sshd option | Default |
 |---|---|---|

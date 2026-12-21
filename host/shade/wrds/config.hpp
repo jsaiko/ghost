@@ -19,8 +19,16 @@
 //   AudioPlayback  DWORD  whether sessions get audio devices: 1 (default), 0
 //   AudioEnumeratorDll SZ the DLL that gives them: ghost-audio.dll
 //   AudioCapture   DWORD  whether they include a microphone: 1 (default), 0;
-//                         read by ghost-audio.dll and shade-session, not
+//                         read by ghost-audio.dll and shade, not
 //                         here
+//   ClientScale    DWORD  whether sessions take the viewer's scale: 1
+//                         (default), 0; read by shade, not here
+//   DriveRedirection DWORD whether TermService's drive redirection
+//                         (RDPDR) is given a channel to shade, which
+//                         shows the viewer's shared folders as
+//                         \\tsclient\<name>: 1 (default), 0
+//   ChannelByteMode DWORD  that channel's pipe as a byte stream rather
+//                         than one message a PDU: 0 (default), 1
 
 #pragma once
 
@@ -48,6 +56,12 @@ bool audio_playback();
 // AudioEnumeratorDll SZ: the DLL that gives sessions their audio devices
 // (WTS_QUERY_AUDIOENUM_DLL); absent, ghost-audio.dll beside this one.
 std::wstring audio_enumerator_dll();
+// DriveRedirection DWORD: whether RDPDR gets a channel (connection.cpp):
+// 1 (the default), or 0 for none, which leaves drive redirection off.
+bool drive_redirection();
+// ChannelByteMode DWORD: whether a channel's pipe is a byte stream (1)
+// rather than message mode (0, the default).
+bool channel_byte_mode();
 
 // Who may connect through `winstation`: its own Security value, or the
 // WinStations DefaultSecurity RDP and Horizon use, as a self-relative

@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Joseph Saiko <https://saiko.dev>
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Starting shade-session. As a plain child of this process (`shade
+//! Starting shade. As a plain child of this process (`ghostd
 //! serve`, for development), or -- as the service, running as LocalSystem
 //! -- inside the user's Windows session, as SYSTEM, the way Horizon's
 //! Blast worker runs: this service's own token moved to that session. So
 //! it can follow the session's input desktop -- Winlogon's while the user
 //! signs in, the lock screen or UAC is up, which is SYSTEM's alone -- and
 //! show and drive all of it, from before the user is signed in. Which
-//! user the session is for, shade-session is told (SessionInit).
+//! user the session is for, shade is told (SessionInit).
 //!
 //! Either way the session's channel is its stdin and stdout, and its
 //! stderr goes where its logs should.
@@ -258,14 +258,20 @@ struct AccountSession {
     /// The last client's product id (WTSClientProductId): ghost-wrds's
     /// GDP_CLIENT_PRODUCT_ID, an RDP client's 1, the console's 0.
     product_id: u16,
+    /// Whether this service remembers connecting it (gdp_sessions).
+    remembered: bool,
 }
 
 impl AccountSession {
     /// Whether GDP connected it last, which is what lets ghost-wrds
     /// reconnect it: TermService reconnects only a session of the protocol
-    /// asking.
+    /// asking. A session disconnected by its connection breaking (this
+    /// service stopping) reads product id 0, as the console's does: then
+    /// only this service's memory of it tells.
     fn is_gdp(&self) -> bool {
-        is_gdp_winstation(&self.winstation) || (self.winstation.is_empty() && self.product_id == GDP_CLIENT_PRODUCT_ID)
+        is_gdp_winstation(&self.winstation)
+            || (self.winstation.is_empty()
+                && (self.product_id == GDP_CLIENT_PRODUCT_ID || (self.product_id == 0 && self.remembered)))
     }
 
     /// The protocol it's under, for the user.
@@ -289,6 +295,7 @@ fn account_sessions(account: &Account) -> Result<Vec<AccountSession>> {
         bail!("cannot list Windows sessions (error {})", unsafe { GetLastError() });
     }
     let sessions = unsafe { std::slice::from_raw_parts(infos, count as usize) };
+    let remembered = gdp_sessions::read();
     let mut found = Vec::new();
     for s in sessions {
         let mut token: HANDLE = ptr::null_mut();
@@ -296,16 +303,83 @@ fn account_sessions(account: &Account) -> Result<Vec<AccountSession>> {
             continue; // no user signed in there
         }
         if token_is(token, &account.sid) {
-            found.push(AccountSession {
+            let mut session = AccountSession {
                 id: s.SessionId,
                 winstation: unsafe { wide_to_string(s.pWinStationName) },
                 product_id: query_u16(s.SessionId, WTSClientProductId).unwrap_or(0),
-            });
+                remembered: false,
+            };
+            let logon = logon_unix(s.SessionId).unwrap_or(0);
+            if remembered.contains(&(s.SessionId, logon)) {
+                if session.winstation.is_empty() || is_gdp_winstation(&session.winstation) {
+                    session.remembered = true;
+                } else {
+                    // Connected under another protocol now (the console or
+                    // a client took it while this service wasn't running).
+                    gdp_sessions::forget(s.SessionId);
+                }
+            }
+            found.push(session);
         }
         unsafe { CloseHandle(token) };
     }
     unsafe { WTSFreeMemory(infos.cast()) };
     Ok(found)
+}
+
+/// The Windows sessions this service connected through ghost-wrds, kept in
+/// its state directory so they're still known as GDP's after it restarts:
+/// stopping it breaks their connections, and a session disconnected that
+/// way reads as the console's (AccountSession::is_gdp). One line each, the
+/// session's id and logon time (ids are reused); lines for sessions that
+/// are gone are dropped as the file is next written.
+pub mod gdp_sessions {
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    fn path() -> PathBuf {
+        crate::service::state_dir().join("gdp-sessions")
+    }
+
+    pub(super) fn read() -> Vec<(u32, i64)> {
+        let text = std::fs::read_to_string(path()).unwrap_or_default();
+        text.lines()
+            .filter_map(|line| {
+                let (id, logon) = line.split_once(' ')?;
+                Some((id.parse().ok()?, logon.parse().ok()?))
+            })
+            .collect()
+    }
+
+    fn update(change: impl FnOnce(&mut Vec<(u32, i64)>)) {
+        let _held = LOCK.lock().unwrap();
+        let mut entries: Vec<(u32, i64)> =
+            read().into_iter().filter(|&(id, logon)| super::logon_unix(id) == Some(logon)).collect();
+        change(&mut entries);
+        let text: String = entries.iter().map(|(id, logon)| format!("{id} {logon}\n")).collect();
+        if let Err(e) = std::fs::write(path(), text) {
+            tracing::warn!("cannot write {}: {e}", path().display());
+        }
+    }
+
+    /// Windows session `id` is connected through ghost-wrds.
+    pub fn remember(id: u32) {
+        let Some(logon) = super::logon_unix(id) else {
+            return;
+        };
+        update(|entries| {
+            if !entries.contains(&(id, logon)) {
+                entries.push((id, logon));
+            }
+        });
+    }
+
+    /// Windows session `id` is logged out, or under another protocol now.
+    pub fn forget(id: u32) {
+        update(|entries| entries.retain(|&(e, _)| e != id));
+    }
 }
 
 /// Windows session `id`'s connect state (WTS_CONNECTSTATE_CLASS), if it exists.
@@ -449,7 +523,7 @@ pub fn spawn_in_session(exe: &Path, args: &[String], session_id: u32, log: File)
     unsafe { CloseHandle(token) };
     let mut spawned = result?;
     spawned.windows_session = session_id;
-    tracing::info!("starting shade-session in Windows session {session_id}");
+    tracing::info!("starting shade in Windows session {session_id}");
     Ok(spawned)
 }
 
@@ -617,7 +691,11 @@ mod tests {
     }
 
     fn session(winstation: &str, product_id: u16) -> AccountSession {
-        AccountSession { id: 1, winstation: winstation.into(), product_id }
+        AccountSession { id: 1, winstation: winstation.into(), product_id, remembered: false }
+    }
+
+    fn remembered(winstation: &str, product_id: u16) -> AccountSession {
+        AccountSession { remembered: true, ..session(winstation, product_id) }
     }
 
     #[test]
@@ -631,6 +709,11 @@ mod tests {
         assert!(session("", GDP_CLIENT_PRODUCT_ID).is_gdp());
         assert!(!session("", 1).is_gdp());
         assert!(!session("", 0).is_gdp());
+        // Disconnected by this service stopping, which reads as the
+        // console's: by this service's memory of it.
+        assert!(remembered("", 0).is_gdp());
+        assert!(!remembered("", 1).is_gdp());
+        assert!(!remembered("Console", 0).is_gdp());
     }
 
     #[test]

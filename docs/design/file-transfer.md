@@ -8,8 +8,9 @@ way, one stream per file. With `file-clipboard` a copy pastes through the
 desktop's own file manager both ways, folders included, and with
 `file-share` the client's folders show up in the host's file manager:
 each side mounts the other's files with FUSE (a Windows client offers
-Explorer virtual files instead) and the bytes come over as they are
-read ("Paste and shared folders" below).
+Explorer virtual files instead, and the Windows host shows shared
+folders as redirected drives) and the bytes come over as they are read
+("Paste and shared folders" below).
 
 Code: libgdp's additional streams (`transport.hpp`,
 `src/transport/quic_conn.cpp`), `file_transfer.hpp` and `file_list.hpp`,
@@ -266,6 +267,43 @@ gnome-remote-desktop, FreeRDP) and RustDesk's.
   Baloo and backup tools would crawl a remote mount -- and adds a GTK
   bookmark and a KDE Places entry (`file_bookmarks.*`), removed with the
   share and, after a crash, at the next start.
+
+## Windows host
+
+The Windows host does the same with code of its own
+(`host/shade/session/files/`, host/shade/README.md): the receiver and
+sender follow wraith's rules (a hidden temporary file renamed into place
+without replacing, `FileWindow`, the kept lists), and the client's copies
+go on the session's clipboard as Explorer's virtual files, as spectre's
+Windows clipboard offers the host's. Two things differ, both because
+shade runs as SYSTEM:
+
+- Every file operation impersonates the user signed in to the session
+  (`WTSQueryUserToken`), so a viewer reads only what that user could --
+  any program can put any path on the clipboard -- and what it sends is
+  theirs.
+- Explorer reads virtual files by calling into the clipboard's object
+  over COM, which must not be a SYSTEM process's. The offer lives in a
+  clipboard helper, shade started again as the user
+  (`shade -F`), which reads through shade over a pipe
+  (`proto/shade_files.proto`); shade turns each read into a
+  `FileFetch` (`ClientFileReads`, spectre's `HostFileReads` with the
+  host's request and answer).
+
+With no FUSE, the client's shared folders (`file-share`) are drives,
+`\\tsclient\<name>`, through Windows' own drive redirection
+(`session/drives/`): in a session ghost-wrds connected, UmRdpService
+opens RDP's `RDPDR` channel through the protocol provider, and shade
+plays the RDP client's part of [MS-RDPEFS] on it, announcing each share
+as a drive and answering rdpdr.sys's requests from the client with
+`FileFetch` by `share_id` and path. That was chosen over ProjFS and the
+Cloud Files API, which keep what is read on local disk and can only
+approximate read-only, and over WinFsp, a third-party driver to install;
+it costs nothing to install, and Explorer, `net use` and every program
+already know redirected drives. The price: only sessions ghost-wrds
+connected have the channel, so `file-share` isn't offered under
+`ghostd serve`, and RDPDR names its client once per channel, so the
+first viewer that shares names the drives.
 
 ## Limitations
 
