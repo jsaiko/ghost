@@ -25,6 +25,7 @@ namespace {
 struct Free {
 	void operator()(EVP_PKEY *p) const { EVP_PKEY_free(p); }
 	void operator()(X509 *p) const { X509_free(p); }
+	void operator()(X509_NAME *p) const { X509_NAME_free(p); }
 	void operator()(BIO *p) const { BIO_free(p); }
 };
 template <typename T> using Owned = std::unique_ptr<T, Free>;
@@ -82,10 +83,17 @@ bool SessionCert::generate(std::string *error) {
 	ASN1_INTEGER_set_uint64(X509_get_serialNumber(cert.get()), serial >> 1);
 	X509_gmtime_adj(X509_getm_notBefore(cert.get()), -24 * 60 * 60);
 	X509_gmtime_adj(X509_getm_notAfter(cert.get()), 10L * 365 * 24 * 60 * 60);
-	X509_NAME *name = X509_get_subject_name(cert.get());
-	X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
-		reinterpret_cast<const unsigned char *>("wraith session"), -1, -1, 0);
-	X509_set_issuer_name(cert.get(), name);
+	// Built apart from the certificate: OpenSSL 4's X509_get_subject_name
+	// returns a const name.
+	Owned<X509_NAME> name(X509_NAME_new());
+	if (!name ||
+		!X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC,
+			reinterpret_cast<const unsigned char *>("wraith session"), -1, -1, 0) ||
+		!X509_set_subject_name(cert.get(), name.get()) ||
+		!X509_set_issuer_name(cert.get(), name.get())) {
+		*error = "certificate naming failed";
+		return false;
+	}
 	if (!X509_set_pubkey(cert.get(), key.get()) || !X509_sign(cert.get(), key.get(), EVP_sha256())) {
 		*error = "certificate signing failed";
 		return false;
