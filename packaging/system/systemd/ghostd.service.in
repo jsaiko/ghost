@@ -46,6 +46,8 @@ StateDirectoryMode=0700
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 ProtectSystem=strict
+# strict makes /run read-only too; ghostd creates its sockets in /run/ghost.
+ReadWritePaths=/run/ghost
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
